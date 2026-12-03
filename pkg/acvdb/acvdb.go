@@ -7,7 +7,8 @@
 //
 // Tracing is on only when ACVDB_REPLICA_TRACE (the trace's path) and
 // ACVDB_NODE (this process's node number) are set.  Otherwise every function
-// here but Forward does nothing, and Milvus behaves as stock.
+// here but Forward does nothing, and Milvus traces nothing.  The proxy's
+// preference for delegators on its own host is in acvdb_local.go.
 //
 // Positions are WAL time ticks; ACVDB renumbers them into its own 1, 2, ...
 // write order:

@@ -77,3 +77,12 @@ func TestReceivedOnlyGrows(t *testing.T) {
 	assert.Equal(t, uint64(12), Received("v"))
 	assert.Equal(t, uint64(0), Received("other"))
 }
+
+func TestPreferLocal(t *testing.T) {
+	addr := func(a string) string { return a }
+	nodes := map[int64]string{1: "10.0.0.1:22222", 2: "10.0.0.2:22222", 3: "10.0.0.2:21125"}
+	assert.Equal(t, map[int64]string{2: "10.0.0.2:22222", 3: "10.0.0.2:21125"}, PreferLocal(nodes, addr, "10.0.0.2"))
+	// None on this host, or an address without a port: all of them.
+	assert.Equal(t, nodes, PreferLocal(nodes, addr, "10.0.0.9"))
+	assert.Equal(t, map[int64]string{1: "10.0.0.1"}, PreferLocal(map[int64]string{1: "10.0.0.1"}, addr, "10.0.0.1"))
+}

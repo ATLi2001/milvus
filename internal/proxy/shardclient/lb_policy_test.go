@@ -229,6 +229,45 @@ func (s *LBPolicySuite) TestPreferredNodeHintFallback() {
 	s.True(selectedByBalancer)
 }
 
+// ACVDB: without a preferred node, the balancer chooses among the
+// serviceable delegators on the proxy's host, or among all of them when
+// none there is serviceable.
+func (s *LBPolicySuite) TestLocalDelegatorsPreferred() {
+	ctx := context.Background()
+	ip := paramtable.Get().ProxyGrpcServerCfg.IP
+	paramtable.Get().ProxyGrpcServerCfg.IP = "10.0.0.2"
+	defer func() { paramtable.Get().ProxyGrpcServerCfg.IP = ip }()
+	workload := ChannelWorkload{
+		Db:             s.dbName,
+		CollectionName: s.collectionName,
+		CollectionID:   s.collectionID,
+		Channel:        s.channels[0],
+		Nq:             1,
+	}
+
+	nodes := []NodeInfo{
+		{NodeID: 1, Address: "10.0.0.1:22222", Serviceable: true},
+		{NodeID: 2, Address: "10.0.0.2:22222", Serviceable: true},
+		{NodeID: 3, Address: "10.0.0.3:22222", Serviceable: true},
+	}
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(nodes, nil).Once()
+	s.lbBalancer.EXPECT().RegisterNodeInfo(mock.Anything)
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, []int64{2}, int64(1)).Return(int64(2), nil).Once()
+	excludeNodes := typeutil.NewUniqueSet()
+	targetNode, _, err := s.lbPolicy.selectNode(ctx, s.lbBalancer, workload, &excludeNodes)
+	s.NoError(err)
+	s.Equal(int64(2), targetNode.NodeID)
+
+	nodes[1].Serviceable = false
+	s.mgr.EXPECT().GetShard(mock.Anything, true, s.dbName, s.collectionName, s.collectionID, s.channels[0]).Return(nodes, nil).Once()
+	s.lbBalancer.EXPECT().SelectNode(mock.Anything, mock.MatchedBy(func(ids []int64) bool {
+		return len(ids) == 2 && lo.Contains(ids, int64(1)) && lo.Contains(ids, int64(3))
+	}), int64(1)).Return(int64(3), nil).Once()
+	targetNode, _, err = s.lbPolicy.selectNode(ctx, s.lbBalancer, workload, &excludeNodes)
+	s.NoError(err)
+	s.Equal(int64(3), targetNode.NodeID)
+}
+
 func (s *LBPolicySuite) TestExecuteUsesPreferredNodeHint() {
 	ctx := context.Background()
 

@@ -28,6 +28,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/querycoordv2/params"
 	"github.com/milvus-io/milvus/internal/types"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
@@ -217,6 +218,11 @@ func (lb *LBPolicyImpl) selectNode(ctx context.Context, balancer LBBalancer, wor
 			return preferredNode, false, nil
 		} else if workload.PreferredNodeID != 0 {
 			recordPreferredNodeSelection(metrics.PreferredNodeUnavailableLabel)
+		}
+
+		// ACVDB: a read that prefers no node stays in the proxy's region.
+		if workload.PreferredNodeID == 0 {
+			serviceableNodes = acvdb.PreferLocal(serviceableNodes, func(n NodeInfo) string { return n.Address }, paramtable.Get().ProxyGrpcServerCfg.IP)
 		}
 
 		balancer.RegisterNodeInfo(lo.Values(candidateNodes))
