@@ -28,6 +28,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/function/rerank"
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
@@ -1169,7 +1170,7 @@ func (t *searchTask) searchShard(ctx context.Context, nodeID int64, qn types.Que
 	var result *internalpb.SearchResults
 	var err error
 
-	result, err = qn.Search(ctx, req)
+	result, err = qn.Search(acvdb.Forward(ctx), req)
 	if err != nil {
 		log.Warn("QueryNode search return error", zap.Error(err))
 		// globalMetaCache.DeprecateShardCache(t.request.GetDbName(), t.collectionName)

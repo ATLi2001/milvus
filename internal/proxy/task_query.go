@@ -24,6 +24,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/shallowcopy"
 	typeutil2 "github.com/milvus-io/milvus/internal/util/typeutil"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
@@ -741,7 +742,7 @@ func (t *queryTask) queryShard(ctx context.Context, nodeID int64, qn types.Query
 		zap.Int64("nodeID", nodeID),
 		zap.String("channel", channel))
 
-	result, err := qn.Query(ctx, req)
+	result, err := qn.Query(acvdb.Forward(ctx), req)
 	if err != nil {
 		log.Warn("QueryNode query return error", zap.Error(err))
 		t.shardclientMgr.InvalidateShardLeaderCache([]int64{t.GetCollectionID()})

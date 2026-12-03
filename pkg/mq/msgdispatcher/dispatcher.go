@@ -28,6 +28,7 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/metrics"
 	"github.com/milvus-io/milvus/pkg/v2/mq/common"
@@ -312,6 +313,7 @@ func (d *Dispatcher) work() {
 				}
 				continue
 			}
+			acvdb.NoteReceived(vchannel, p.EndTs)
 			if d.targets.Len() > 1 {
 				// for dispatcher with multiple targets, split target if err occurs
 				err = t.send(p)

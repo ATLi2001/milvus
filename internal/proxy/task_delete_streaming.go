@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
@@ -77,6 +78,7 @@ func (dt *deleteTask) Execute(ctx context.Context) (err error) {
 		return err
 	}
 	dt.sessionTS = resp.MaxTimeTick()
+	acvdb.LogWrites(ctx, "delete", dt.sessionTS)
 	dt.count += numRows
 	return nil
 }

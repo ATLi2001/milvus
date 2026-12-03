@@ -9,6 +9,7 @@ import (
 
 	"github.com/milvus-io/milvus/internal/distributed/streaming"
 	"github.com/milvus-io/milvus/internal/util/hookutil"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
 	"github.com/milvus-io/milvus/pkg/v2/util/merr"
@@ -45,6 +46,7 @@ func (ut *upsertTask) Execute(ctx context.Context) error {
 	}
 	// Update result.Timestamp for session consistency.
 	ut.result.Timestamp = resp.MaxTimeTick()
+	acvdb.LogWrites(ctx, "upsert", ut.result.Timestamp)
 	return nil
 }
 
