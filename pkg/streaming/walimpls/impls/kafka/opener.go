@@ -3,7 +3,6 @@ package kafka
 import (
 	"context"
 	"fmt"
-	"sync"
 
 	"github.com/confluentinc/confluent-kafka-go/kafka"
 	"go.uber.org/zap"
@@ -17,10 +16,10 @@ import (
 var _ walimpls.OpenerImpls = (*openerImpl)(nil)
 
 // newOpenerImpl creates a new openerImpl instance.
-func newOpenerImpl(producers []*kafka.Producer, consumerConfig kafka.ConfigMap) *openerImpl {
+func newOpenerImpl(p *kafka.Producer, consumerConfig kafka.ConfigMap) *openerImpl {
 	o := &openerImpl{
 		n:              syncutil.NewAsyncTaskNotifier[struct{}](),
-		producers:      producers,
+		p:              p,
 		consumerConfig: consumerConfig,
 	}
 	go o.execute()
@@ -30,7 +29,7 @@ func newOpenerImpl(producers []*kafka.Producer, consumerConfig kafka.ConfigMap) 
 // openerImpl is the opener implementation for kafka wal.
 type openerImpl struct {
 	n              *syncutil.AsyncTaskNotifier[struct{}]
-	producers      []*kafka.Producer
+	p              *kafka.Producer
 	consumerConfig kafka.ConfigMap
 }
 
@@ -40,7 +39,7 @@ func (o *openerImpl) Open(ctx context.Context, opt *walimpls.OpenOption) (walimp
 	}
 	return &walImpl{
 		WALHelper:      helper.NewWALHelper(opt),
-		producers:      o.producers,
+		p:              o.p,
 		consumerConfig: o.consumerConfig,
 	}, nil
 }
@@ -48,24 +47,11 @@ func (o *openerImpl) Open(ctx context.Context, opt *walimpls.OpenOption) (walimp
 func (o *openerImpl) execute() {
 	defer o.n.Finish(struct{}{})
 
-	var wg sync.WaitGroup
-	for _, p := range o.producers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			o.observe(p)
-		}()
-	}
-	wg.Wait()
-}
-
-// observe logs a producer's events until the opener closes.
-func (o *openerImpl) observe(p *kafka.Producer) {
 	for {
 		select {
 		case <-o.n.Context().Done():
 			return
-		case ev, ok := <-p.Events():
+		case ev, ok := <-o.p.Events():
 			if !ok {
 				panic("kafka producer events channel should never be closed before the execute observer exit")
 			}
@@ -86,7 +72,5 @@ func (o *openerImpl) observe(p *kafka.Producer) {
 func (o *openerImpl) Close() {
 	o.n.Cancel()
 	o.n.BlockUntilFinish()
-	for _, p := range o.producers {
-		p.Close()
-	}
+	o.p.Close()
 }

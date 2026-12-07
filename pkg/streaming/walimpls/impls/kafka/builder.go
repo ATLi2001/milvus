@@ -28,31 +28,12 @@ func (b *builderImpl) Name() message.WALName {
 func (b *builderImpl) Build() (walimpls.OpenerImpls, error) {
 	producerConfig, consumerConfig := b.getProducerConfig(), b.getConsumerConfig()
 
-	// ACVDB's fork: several producers, so several connections to the
-	// leader broker.  A broker serves one request per connection at a
-	// time, so with acks=all one connection carries about one produce per
-	// replication round trip, and concurrent appends queued behind each
-	// other's.  Spreading appends over producers is safe: appends already
-	// run concurrently, so offsets never had to follow time ticks (the
-	// scanner's reorder buffer sorts them), and every produce is still
-	// acks=all.
-	producers := make([]*kafka.Producer, numProducers)
-	for i := range producers {
-		p, err := kafka.NewProducer(&producerConfig)
-		if err != nil {
-			for _, p := range producers[:i] {
-				p.Close()
-			}
-			return nil, err
-		}
-		producers[i] = p
+	p, err := kafka.NewProducer(&producerConfig)
+	if err != nil {
+		return nil, err
 	}
-	return newOpenerImpl(producers, consumerConfig), nil
+	return newOpenerImpl(p, consumerConfig), nil
 }
-
-// numProducers is how many producers (connections) the WAL spreads its
-// appends over.  Four keep a 4-client local run's produces from queueing.
-const numProducers = 4
 
 // getProducerAndConsumerConfig returns the producer and consumer config.
 func (b *builderImpl) getProducerConfig() kafka.ConfigMap {
