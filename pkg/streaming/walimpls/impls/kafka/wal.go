@@ -2,6 +2,7 @@ package kafka
 
 import (
 	"context"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"github.com/confluentinc/confluent-kafka-go/kafka"
@@ -17,7 +18,8 @@ var _ walimpls.WALImpls = (*walImpl)(nil)
 
 type walImpl struct {
 	*helper.WALHelper
-	p              *kafka.Producer
+	producers      []*kafka.Producer
+	next           atomic.Uint64 // the producer the next append uses, mod len(producers)
 	consumerConfig kafka.ConfigMap
 }
 
@@ -49,7 +51,8 @@ func (w *walImpl) produce(ctx context.Context, value []byte, headers []kafka.Hea
 	ch := make(chan kafka.Event, 1)
 	topic := w.Channel().Name
 
-	if err := w.p.Produce(&kafka.Message{
+	p := w.producers[w.next.Add(1)%uint64(len(w.producers))]
+	if err := p.Produce(&kafka.Message{
 		TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: 0},
 		Value:          value,
 		Headers:        headers,
