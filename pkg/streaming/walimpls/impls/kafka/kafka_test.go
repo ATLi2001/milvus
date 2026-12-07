@@ -23,13 +23,13 @@ func TestRegistry(t *testing.T) {
 	assert.NotNil(t, registeredB)
 	assert.Equal(t, message.WALNameKafka, registeredB.Name())
 
-	id, err := message.UnmarshalMessageID(&commonpb.MessageID{WALName: commonpb.WALName(message.WALNameKafka), Id: kafkaID(123).Marshal()})
+	id, err := message.UnmarshalMessageID(&commonpb.MessageID{WALName: commonpb.WALName(message.WALNameKafka), Id: kafkaID{offset: 123}.Marshal()})
 	assert.NoError(t, err)
-	assert.True(t, id.EQ(kafkaID(123)))
+	assert.True(t, id.EQ(kafkaID{offset: 123}))
 
-	id, err = message.UnmarshalMessageID(kafkaID(-2).IntoProto())
+	id, err = message.UnmarshalMessageID(kafkaID{offset: -2}.IntoProto())
 	assert.NoError(t, err)
-	assert.True(t, id.EQ(kafkaID(-2)))
+	assert.True(t, id.EQ(kafkaID{offset: -2}))
 }
 
 func TestKafka(t *testing.T) {

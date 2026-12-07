@@ -13,12 +13,12 @@ import (
 var _ walimpls.ScannerImpls = (*scannerImpl)(nil)
 
 // newScanner creates a new scanner.
-func newScanner(scannerName string, exclude *kafkaID, consumer *kafka.Consumer) *scannerImpl {
+func newScanner(scannerName string, start kafkaID, consumer *kafka.Consumer) *scannerImpl {
 	s := &scannerImpl{
 		ScannerHelper: helper.NewScannerHelper(scannerName),
 		consumer:      consumer,
 		msgChannel:    make(chan message.ImmutableMessage, 1),
-		exclude:       exclude,
+		start:         start,
 	}
 	go s.executeConsume()
 	return s
@@ -29,7 +29,7 @@ type scannerImpl struct {
 	*helper.ScannerHelper
 	consumer   *kafka.Consumer
 	msgChannel chan message.ImmutableMessage
-	exclude    *kafkaID
+	start      kafkaID // the first id to deliver; earlier ones are skipped.
 }
 
 // Chan returns the channel of message.
@@ -62,27 +62,18 @@ func (s *scannerImpl) executeConsume() {
 			s.Finish(err)
 			return
 		}
-		messageID := kafkaID(msg.TopicPartition.Offset)
-		if s.exclude != nil && messageID.EQ(*s.exclude) {
-			// Skip the message that is exclude for StartAfter semantics.
-			continue
-		}
-
-		properties := make(map[string]string, len(msg.Headers))
-		for _, header := range msg.Headers {
-			properties[header.Key] = string(header.Value)
-		}
-
-		newImmutableMessage := message.NewImmutableMesasge(
-			messageID,
-			msg.Value,
-			properties,
-		)
-		select {
-		case <-s.Context().Done():
-			s.Finish(nil)
+		msgs, err := unpackRecord(msg, s.start)
+		if err != nil {
+			s.Finish(err)
 			return
-		case s.msgChannel <- newImmutableMessage:
+		}
+		for _, newImmutableMessage := range msgs {
+			select {
+			case <-s.Context().Done():
+				s.Finish(nil)
+				return
+			case s.msgChannel <- newImmutableMessage:
+			}
 		}
 	}
 }

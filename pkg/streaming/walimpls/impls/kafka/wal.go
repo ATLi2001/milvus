@@ -37,26 +37,35 @@ func (w *walImpl) Append(ctx context.Context, msg message.MutableMessage) (messa
 		header := kafka.Header{Key: key, Value: []byte(value)}
 		headers = append(headers, header)
 	}
+	offset, err := w.produce(ctx, pb.Payload, headers)
+	if err != nil {
+		return nil, err
+	}
+	return kafkaID{offset: offset}, nil
+}
+
+// produce writes one record and waits for Kafka's delivery report.
+func (w *walImpl) produce(ctx context.Context, value []byte, headers []kafka.Header) (kafka.Offset, error) {
 	ch := make(chan kafka.Event, 1)
 	topic := w.Channel().Name
 
 	if err := w.p.Produce(&kafka.Message{
 		TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: 0},
-		Value:          pb.Payload,
+		Value:          value,
 		Headers:        headers,
 	}, ch); err != nil {
-		return nil, err
+		return 0, err
 	}
 
 	select {
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return 0, ctx.Err()
 	case event := <-ch:
 		relatedMsg := event.(*kafka.Message)
 		if relatedMsg.TopicPartition.Error != nil {
-			return nil, relatedMsg.TopicPartition.Error
+			return 0, relatedMsg.TopicPartition.Error
 		}
-		return kafkaID(relatedMsg.TopicPartition.Offset), nil
+		return relatedMsg.TopicPartition.Offset, nil
 	}
 }
 
@@ -75,7 +84,9 @@ func (w *walImpl) Read(ctx context.Context, opt walimpls.ReadOption) (s walimpls
 		Topic:     &topic,
 		Partition: 0,
 	}
-	var exclude *kafkaID
+	// The scanner skips the messages before start, which matters only
+	// inside a packed record: Kafka seeks to records, not messages.
+	var start kafkaID
 	switch t := opt.DeliverPolicy.GetPolicy().(type) {
 	case *streamingpb.DeliverPolicy_All:
 		seekPosition.Offset = kafka.OffsetBeginning
@@ -86,14 +97,17 @@ func (w *walImpl) Read(ctx context.Context, opt walimpls.ReadOption) (s walimpls
 		if err != nil {
 			return nil, err
 		}
-		seekPosition.Offset = kafka.Offset(id)
+		seekPosition.Offset = id.offset
+		start = id
 	case *streamingpb.DeliverPolicy_StartAfter:
 		id, err := unmarshalMessageID(t.StartAfter.GetId())
 		if err != nil {
 			return nil, err
 		}
-		seekPosition.Offset = kafka.Offset(id)
-		exclude = &id
+		// The next id after id: the next message of its record, or, past
+		// the record's last one, the next record (ids order by offset).
+		seekPosition.Offset = id.offset
+		start = kafkaID{offset: id.offset, index: id.index + 1}
 	default:
 		panic("unknown deliver policy")
 	}
@@ -101,7 +115,7 @@ func (w *walImpl) Read(ctx context.Context, opt walimpls.ReadOption) (s walimpls
 	if err := c.Assign([]kafka.TopicPartition{seekPosition}); err != nil {
 		return nil, errors.Wrap(err, "failed to assign kafka consumer")
 	}
-	return newScanner(opt.Name, exclude, c), nil
+	return newScanner(opt.Name, start, c), nil
 }
 
 func (w *walImpl) Truncate(ctx context.Context, id message.MessageID) error {
