@@ -163,6 +163,9 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 		return nil, status.NewOnShutdownError("wal is on shutdown")
 	case <-w.interceptorBuildResult.Interceptor.Ready():
 	}
+	if msg.MessageType() == message.MessageTypeTxn {
+		return w.appendTxn(ctx, msg) // ACVDB's fork: a transaction in one record.
+	}
 
 	// Setup the term of wal.
 	msg = msg.WithWALTerm(w.Channel().Term)
