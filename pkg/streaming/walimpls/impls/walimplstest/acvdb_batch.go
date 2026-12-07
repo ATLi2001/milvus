@@ -6,12 +6,8 @@ package walimplstest
 import (
 	"context"
 	"encoding/json"
-	"math/rand"
-
-	"github.com/cockroachdb/errors"
 
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
-	"github.com/milvus-io/milvus/pkg/v2/streaming/util/types"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/walimpls"
 )
 
@@ -19,16 +15,10 @@ var _ walimpls.BatchAppender = &walImpls{}
 
 // AppendBatch writes msgs as consecutive entries under one lock, so a
 // reader sees all of them or none, as a packed Kafka record (ACVDB's fork).
-// It fails as Append does.
+// It fails as Append does, with one random decision for the whole batch.
 func (w *walImpls) AppendBatch(ctx context.Context, msgs []message.MutableMessage) ([]message.MessageID, error) {
-	if w.Channel().AccessMode != types.AccessModeRW {
-		panic("write on a wal that is not in read-write mode")
-	}
-	if fenced.Contain(w.Channel().Name) {
-		return nil, errors.Mark(errors.New("err"), walimpls.ErrFenced)
-	}
-	if enableFenceError.Load() && rand.Int31n(30) == 0 {
-		return nil, errors.New("random error")
+	if err := w.checkAppend(true); err != nil {
+		return nil, err
 	}
 	return w.datas.AppendBatch(ctx, msgs)
 }

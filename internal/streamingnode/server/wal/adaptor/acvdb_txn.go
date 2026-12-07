@@ -2,9 +2,7 @@ package adaptor
 
 import (
 	"context"
-	"time"
 
-	"github.com/cenkalti/backoff/v4"
 	"github.com/cockroachdb/errors"
 	"go.uber.org/zap"
 
@@ -46,16 +44,16 @@ func (w *walAdaptorImpl) appendTxn(ctx context.Context, txnMsg message.MutableMe
 	var extraAppendResult utility.ExtraAppendResult
 	ctx = utility.WithExtraAppendResult(ctx, &extraAppendResult)
 	ids, err := batchInterceptor.DoAppendBatch(ctx, msgs,
-		func(ctx context.Context, msgs []message.MutableMessage) ([]message.MessageID, error) {
-			return w.retryAppendBatchWhenRecoverableError(ctx, batcher, msgs)
+		func(ctx context.Context, msgs []message.MutableMessage) (ids []message.MessageID, err error) {
+			err = w.retryWhenRecoverableError(ctx, func() (err error) {
+				ids, err = batcher.AppendBatch(ctx, msgs)
+				return err
+			}, "append batch into wal impls failed, retrying...", zap.Int("messages", len(msgs)))
+			return ids, err
 		})
 	if err != nil {
 		if errors.Is(err, walimpls.ErrFenced) {
-			if w.isFenced.CompareAndSwap(false, true) {
-				w.forceCancelAfterGracefulTimeout()
-				w.Logger().Warn("wal is fenced, mark as unavailable, all append opertions will be rejected", zap.Error(err))
-			}
-			return nil, status.NewChannelFenced(w.Channel().String())
+			return nil, w.onFenced(err)
 		}
 		return nil, err
 	}
@@ -109,35 +107,4 @@ func unpackTxn(txnMsg message.MutableMessage) ([]message.MutableMessage, error) 
 		msgs = append(msgs, msg)
 	}
 	return append(msgs, commit), nil
-}
-
-// retryAppendBatchWhenRecoverableError is retryAppendWhenRecoverableError
-// for a batch.
-func (w *walAdaptorImpl) retryAppendBatchWhenRecoverableError(ctx context.Context, batcher walimpls.BatchAppender, msgs []message.MutableMessage) ([]message.MessageID, error) {
-	backoff := backoff.NewExponentialBackOff()
-	backoff.InitialInterval = 10 * time.Millisecond
-	backoff.MaxInterval = 5 * time.Second
-	backoff.MaxElapsedTime = 0
-	backoff.Reset()
-
-	for i := 0; ; i++ {
-		ids, err := batcher.AppendBatch(ctx, msgs)
-		if err == nil {
-			return ids, nil
-		}
-		if errors.IsAny(err, context.Canceled, context.DeadlineExceeded, walimpls.ErrFenced) {
-			return nil, err
-		}
-		w.writeMetrics.ObserveRetry()
-		nextInterval := backoff.NextBackOff()
-		w.Logger().Warn("append batch into wal impls failed, retrying...", zap.Int("messages", len(msgs)), zap.Int("retry", i), zap.Duration("nextInterval", nextInterval), zap.Error(err))
-
-		select {
-		case <-ctx.Done():
-			return nil, context.Cause(ctx)
-		case <-w.availableCtx.Done():
-			return nil, status.NewOnShutdownError("wal is on shutdown")
-		case <-time.After(nextInterval):
-		}
-	}
 }

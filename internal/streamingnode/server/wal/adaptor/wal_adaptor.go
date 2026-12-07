@@ -200,12 +200,7 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	if err != nil {
 		appendMetrics.Done(nil, err)
 		if errors.Is(err, walimpls.ErrFenced) {
-			// if the append operation of wal is fenced, we should report the error to the client.
-			if w.isFenced.CompareAndSwap(false, true) {
-				w.forceCancelAfterGracefulTimeout()
-				w.Logger().Warn("wal is fenced, mark as unavailable, all append opertions will be rejected", zap.Error(err))
-			}
-			return nil, status.NewChannelFenced(w.Channel().String())
+			return nil, w.onFenced(err)
 		}
 		return nil, err
 	}
@@ -237,8 +232,37 @@ func (w *walAdaptorImpl) Append(ctx context.Context, msg message.MutableMessage)
 	return r, nil
 }
 
+// onFenced handles an append fenced by the wal impls: it marks the wal
+// unavailable, rejecting all later appends, and returns the error to report
+// to the client.
+func (w *walAdaptorImpl) onFenced(err error) error {
+	if w.isFenced.CompareAndSwap(false, true) {
+		w.forceCancelAfterGracefulTimeout()
+		w.Logger().Warn("wal is fenced, mark as unavailable, all append opertions will be rejected", zap.Error(err))
+	}
+	return status.NewChannelFenced(w.Channel().String())
+}
+
 // retryAppendWhenRecoverableError retries the append operation when recoverable error occurs.
 func (w *walAdaptorImpl) retryAppendWhenRecoverableError(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+	var msgID message.MessageID
+	err := w.retryWhenRecoverableError(ctx, func() (err error) {
+		msgID, err = w.rwWALImpls.Append(ctx, msg)
+		return err
+	}, "append message into wal impls failed, retrying...", log.FieldMessage(msg))
+	if err != nil {
+		return nil, err
+	}
+	if msg.MessageType() == message.MessageTypeAlterWAL {
+		// if the append operation is a alter WAL message, we should log the message
+		w.Logger().Info("append alter WAL message to WAL finish", zap.String("channel", msg.VChannel()), zap.Uint64("timetick", msg.TimeTick()))
+	}
+	return msgID, nil
+}
+
+// retryWhenRecoverableError runs appendOnce until it succeeds or some
+// unrecoverable error occurs, logging each retry with logMsg and fields.
+func (w *walAdaptorImpl) retryWhenRecoverableError(ctx context.Context, appendOnce func() error, logMsg string, fields ...zap.Field) error {
 	backoff := backoff.NewExponentialBackOff()
 	backoff.InitialInterval = 10 * time.Millisecond
 	backoff.MaxInterval = 5 * time.Second
@@ -247,26 +271,22 @@ func (w *walAdaptorImpl) retryAppendWhenRecoverableError(ctx context.Context, ms
 
 	// An append operation should be retried until it succeeds or some unrecoverable error occurs.
 	for i := 0; ; i++ {
-		msgID, err := w.rwWALImpls.Append(ctx, msg)
+		err := appendOnce()
 		if err == nil {
-			if msg.MessageType() == message.MessageTypeAlterWAL {
-				// if the append operation is a alter WAL message, we should log the message
-				w.Logger().Info("append alter WAL message to WAL finish", zap.String("channel", msg.VChannel()), zap.Uint64("timetick", msg.TimeTick()))
-			}
-			return msgID, nil
+			return nil
 		}
 		if errors.IsAny(err, context.Canceled, context.DeadlineExceeded, walimpls.ErrFenced) {
-			return nil, err
+			return err
 		}
 		w.writeMetrics.ObserveRetry()
 		nextInterval := backoff.NextBackOff()
-		w.Logger().Warn("append message into wal impls failed, retrying...", log.FieldMessage(msg), zap.Int("retry", i), zap.Duration("nextInterval", nextInterval), zap.Error(err))
+		w.Logger().Warn(logMsg, append(fields, zap.Int("retry", i), zap.Duration("nextInterval", nextInterval), zap.Error(err))...)
 
 		select {
 		case <-ctx.Done():
-			return nil, context.Cause(ctx)
+			return context.Cause(ctx)
 		case <-w.availableCtx.Done():
-			return nil, status.NewOnShutdownError("wal is on shutdown")
+			return status.NewOnShutdownError("wal is on shutdown")
 		case <-time.After(nextInterval):
 		}
 	}

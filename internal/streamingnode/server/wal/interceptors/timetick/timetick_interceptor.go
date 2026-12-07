@@ -33,6 +33,26 @@ func (impl *timeTickAppendInterceptor) Name() string {
 	return interceptorName
 }
 
+// stampTimeTick allocates a timestamp acker for msg and assigns msg its
+// timetick and last confirmed message id.  The caller must ack the acker.
+func stampTimeTick(ctx context.Context, ackManager *ack.AckManager, msg message.MutableMessage) (message.MutableMessage, *ack.Acker, error) {
+	var acker *ack.Acker
+	var err error
+	if msg.BarrierTimeTick() == 0 {
+		if acker, err = ackManager.Allocate(ctx); err != nil {
+			return msg, nil, errors.Wrap(err, "allocate timestamp failed")
+		}
+	} else {
+		if acker, err = ackManager.AllocateWithBarrier(ctx, msg.BarrierTimeTick()); err != nil {
+			return msg, nil, errors.Wrap(err, "allocate timestamp with barrier failed")
+		}
+	}
+	msg = msg.
+		WithTimeTick(acker.Timestamp()).                  // message assigned with these timetick.
+		WithLastConfirmed(acker.LastConfirmedMessageID()) // start consuming from these message id, the message which timetick greater than current timetick will never be lost.
+	return msg, acker, nil
+}
+
 // Do implements AppendInterceptor.
 func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message.MutableMessage, append interceptors.Append) (msgID message.MessageID, err error) {
 	cm := impl.operator.MVCCManager()
@@ -47,23 +67,10 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 	var txnSession *txn.TxnSession
 	var immutableMsg message.ImmutableMessage
 	if msg.MessageType() != message.MessageTypeTimeTick {
-		// Allocate new timestamp acker for message.
 		var acker *ack.Acker
-		if msg.BarrierTimeTick() == 0 {
-			if acker, err = ackManager.Allocate(ctx); err != nil {
-				return nil, errors.Wrap(err, "allocate timestamp failed")
-			}
-		} else {
-			if acker, err = ackManager.AllocateWithBarrier(ctx, msg.BarrierTimeTick()); err != nil {
-				return nil, errors.Wrap(err, "allocate timestamp with barrier failed")
-			}
+		if msg, acker, err = stampTimeTick(ctx, ackManager, msg); err != nil {
+			return nil, err
 		}
-
-		// Assign timestamp to message and call the append method.
-		msg = msg.
-			WithTimeTick(acker.Timestamp()).                  // message assigned with these timetick.
-			WithLastConfirmed(acker.LastConfirmedMessageID()) // start consuming from these message id, the message which timetick greater than current timetick will never be lost.
-
 		defer func() {
 			if err != nil {
 				acker.Ack(ack.OptError(err))

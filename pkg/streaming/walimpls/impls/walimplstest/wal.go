@@ -51,16 +51,25 @@ func (w *walImpls) WALName() message.WALName {
 }
 
 func (w *walImpls) Append(ctx context.Context, msg message.MutableMessage) (message.MessageID, error) {
+	if err := w.checkAppend(msg.MessageType() != message.MessageTypeTimeTick); err != nil {
+		return nil, err
+	}
+	return w.datas.Append(ctx, msg)
+}
+
+// checkAppend is run before each append attempt: it panics on a read-only
+// wal, fails on a fenced channel, and, if mayFail, fails at random.
+func (w *walImpls) checkAppend(mayFail bool) error {
 	if w.Channel().AccessMode != types.AccessModeRW {
 		panic("write on a wal that is not in read-write mode")
 	}
 	if fenced.Contain(w.Channel().Name) {
-		return nil, errors.Mark(errors.New("err"), walimpls.ErrFenced)
+		return errors.Mark(errors.New("err"), walimpls.ErrFenced)
 	}
-	if enableFenceError.Load() && msg.MessageType() != message.MessageTypeTimeTick && rand.Int31n(30) == 0 {
-		return nil, errors.New("random error")
+	if enableFenceError.Load() && mayFail && rand.Int31n(30) == 0 {
+		return errors.New("random error")
 	}
-	return w.datas.Append(ctx, msg)
+	return nil
 }
 
 func (w *walImpls) Read(ctx context.Context, opts walimpls.ReadOption) (walimpls.ScannerImpls, error) {

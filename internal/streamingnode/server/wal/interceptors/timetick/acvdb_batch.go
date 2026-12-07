@@ -3,8 +3,6 @@ package timetick
 import (
 	"context"
 
-	"github.com/cockroachdb/errors"
-
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/timetick/ack"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
@@ -49,18 +47,12 @@ func (impl *timeTickAppendInterceptor) DoAppendBatch(ctx context.Context, msgs [
 	}()
 
 	// Allocate the timestamps in msgs' order, so they ascend.
-	for i, msg := range msgs {
+	for i := range msgs {
 		var acker *ack.Acker
-		if msg.BarrierTimeTick() == 0 {
-			acker, err = ackManager.Allocate(ctx)
-		} else {
-			acker, err = ackManager.AllocateWithBarrier(ctx, msg.BarrierTimeTick())
-		}
-		if err != nil {
-			return nil, errors.Wrap(err, "allocate timestamp failed")
+		if msgs[i], acker, err = stampTimeTick(ctx, ackManager, msgs[i]); err != nil {
+			return nil, err
 		}
 		ackers = append(ackers, acker)
-		msgs[i] = msg.WithTimeTick(acker.Timestamp()).WithLastConfirmed(acker.LastConfirmedMessageID())
 	}
 
 	if session, msgs[0], err = impl.handleBegin(ctx, msgs[0]); err != nil {
