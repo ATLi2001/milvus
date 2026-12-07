@@ -120,6 +120,9 @@ func (u *walAccesserImpl) appendToVChannel(ctx context.Context, vchannel string,
 
 // appendWithTxn appends the messages to the wal with a transaction.
 func (u *walAccesserImpl) appendWithTxn(ctx context.Context, vchannel string, msgs ...message.MutableMessage) AppendResponses {
+	if resp, ok := u.appendPacked(ctx, vchannel, msgs...); ok {
+		return resp // ACVDB's fork: the transaction in one request and one record.
+	}
 	resp := types.NewAppendResponseN(len(msgs))
 
 	// Otherwise, we start a transaction to append the messages.
