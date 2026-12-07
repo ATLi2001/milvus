@@ -1,25 +1,11 @@
 // Package acvdb writes the replica trace of ACVDB, the replicated vector
-// database testbed (github.com/ATLi2001/ACVDB; its docs/milvus.md describes
-// this fork).  The trace has one CSV line per write the proxy appended to
-// the WAL and per read a delegator ran, in ACVDB's format
-// (src/common/workload/replica-trace.h there), joined to ACVDB's client
-// trace by the ids the ACVDB client sends as gRPC metadata.
-//
+// database testbed (github.com/ATLi2001/ACVDB; docs/milvus.md there): one
+// CSV line per write the proxy appended to the WAL and per read a
+// delegator ran, in src/common/workload/replica-trace.h's format, joined to
+// ACVDB's client trace by the ids its client sends as gRPC metadata.
 // Tracing is on only when ACVDB_REPLICA_TRACE (the trace's path) and
-// ACVDB_NODE (this process's node number) are set.  Otherwise every function
-// here but Forward does nothing, and Milvus traces nothing.  The proxy's
-// preference for delegators on its own host is in acvdb_local.go.
-//
-// Positions are WAL time ticks; ACVDB renumbers them into its own 1, 2, ...
-// write order:
-//   - A write's position is the time tick its append returned.  Every
-//     replica stamps that tick on the write's rows, and an upsert's insert
-//     and delete are appended as one transaction, sharing one tick.
-//   - A read's applied is the MVCC timestamp it ran at (the delegator's
-//     tsafe), so it saw exactly the writes with ticks up to applied.
-//   - A read's received is the newest tick this node's dispatcher had taken
-//     in for the read's vchannel (NoteReceived), so the writes in
-//     (applied, received] had reached the node but were not yet applied.
+// ACVDB_NODE (this process's node number) are set; otherwise only Forward
+// acts.  acvdb_local.go holds the proxy's preference for local delegators.
 package acvdb
 
 import (
@@ -112,6 +98,8 @@ func Forward(ctx context.Context) context.Context {
 
 // LogWrites logs a traced write request ("upsert" or "delete") that was
 // appended at time tick position: one line per request id, all at position.
+// Every replica stamps that tick on the write's rows, and an upsert's insert
+// and delete are appended as one transaction, sharing it.
 func LogWrites(ctx context.Context, kind string, position uint64) {
 	if trace == nil {
 		return
@@ -128,8 +116,10 @@ func LogWrites(ctx context.Context, kind string, position uint64) {
 }
 
 // LogRead logs a traced read ("search" or "get") that ran at MVCC timestamp
-// applied, on a node that had taken in its vchannel up to received
-// (Received, loaded after applied was fixed, so applied <= received).
+// applied (the delegator's tsafe), so it saw exactly the writes with ticks up
+// to applied, on a node that had taken in its vchannel up to received
+// (Received, loaded after applied was fixed, so applied <= received): the
+// writes in (applied, received] had reached the node but weren't applied.
 func LogRead(ctx context.Context, kind string, applied, received uint64) {
 	if trace == nil {
 		return
