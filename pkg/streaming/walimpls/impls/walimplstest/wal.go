@@ -54,7 +54,9 @@ func (w *walImpls) Append(ctx context.Context, msg message.MutableMessage) (mess
 	if err := w.checkAppend(msg.MessageType() != message.MessageTypeTimeTick); err != nil {
 		return nil, err
 	}
-	return w.datas.Append(ctx, msg)
+	id, err := w.datas.Append(ctx, msg)
+	walimpls.LeaveSequence(ctx) // ACVDB's fork: handed to the log.
+	return id, err
 }
 
 // checkAppend is run before each append attempt: it panics on a read-only

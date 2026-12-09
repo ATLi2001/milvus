@@ -47,6 +47,7 @@ func (b *builderImpl) getProducerConfig() kafka.ConfigMap {
 	for k, v := range config.ProducerExtraConfig.GetValue() {
 		producerConfig.SetKey(k, v)
 	}
+	keepOrderOnRetry(producerConfig) // ACVDB's fork: acvdb_sequencer.go.
 	return producerConfig
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/interceptors/txn"
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v2/streaming/walimpls"
 )
 
 var _ interceptors.InterceptorWithBatch = (*timeTickAppendInterceptor)(nil)
@@ -46,7 +47,11 @@ func (impl *timeTickAppendInterceptor) DoAppendBatch(ctx context.Context, msgs [
 		}
 	}()
 
-	// Allocate the timestamps in msgs' order, so they ascend.
+	// Allocate the timestamps in msgs' order, so they ascend, in the
+	// sequencer (acvdb_sequencer.go), which the WAL leaves once the record
+	// is handed to the log.
+	ctx = impl.sequencer.Enter(ctx)
+	defer walimpls.LeaveSequence(ctx)
 	for i := range msgs {
 		var acker *ack.Acker
 		if msgs[i], acker, err = stampTimeTick(ctx, ackManager, msgs[i]); err != nil {

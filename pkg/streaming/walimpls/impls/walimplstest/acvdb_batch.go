@@ -20,7 +20,9 @@ func (w *walImpls) AppendBatch(ctx context.Context, msgs []message.MutableMessag
 	if err := w.checkAppend(true); err != nil {
 		return nil, err
 	}
-	return w.datas.AppendBatch(ctx, msgs)
+	ids, err := w.datas.AppendBatch(ctx, msgs)
+	walimpls.LeaveSequence(ctx)
+	return ids, err
 }
 
 func (l *messageLog) AppendBatch(_ context.Context, msgs []message.MutableMessage) ([]message.MessageID, error) {

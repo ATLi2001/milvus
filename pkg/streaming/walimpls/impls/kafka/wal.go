@@ -49,12 +49,14 @@ func (w *walImpl) produce(ctx context.Context, value []byte, headers []kafka.Hea
 	ch := make(chan kafka.Event, 1)
 	topic := w.Channel().Name
 
-	if err := w.p.Produce(&kafka.Message{
+	err := w.p.Produce(&kafka.Message{
 		TopicPartition: kafka.TopicPartition{Topic: &topic, Partition: 0},
 		Value:          value,
 		Headers:        headers,
-	}, ch); err != nil {
-		return 0, err
+	}, ch)
+	sequenced := walimpls.LeaveSequence(ctx) // ACVDB's fork: acvdb_sequencer.go.
+	if err != nil {
+		return 0, fenceIfSequenced(sequenced, err)
 	}
 
 	select {
@@ -63,7 +65,7 @@ func (w *walImpl) produce(ctx context.Context, value []byte, headers []kafka.Hea
 	case event := <-ch:
 		relatedMsg := event.(*kafka.Message)
 		if relatedMsg.TopicPartition.Error != nil {
-			return 0, relatedMsg.TopicPartition.Error
+			return 0, fenceIfSequenced(sequenced, relatedMsg.TopicPartition.Error)
 		}
 		return relatedMsg.TopicPartition.Offset, nil
 	}

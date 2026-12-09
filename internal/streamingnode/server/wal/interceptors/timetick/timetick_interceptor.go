@@ -14,6 +14,7 @@ import (
 	"github.com/milvus-io/milvus/internal/streamingnode/server/wal/utility"
 	"github.com/milvus-io/milvus/pkg/v2/log"
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
+	"github.com/milvus-io/milvus/pkg/v2/streaming/walimpls"
 )
 
 const interceptorName = "timetick"
@@ -27,6 +28,7 @@ var (
 type timeTickAppendInterceptor struct {
 	operator   *timeTickSyncOperator
 	txnManager *txn.TxnManager
+	sequencer  walimpls.Sequencer // ACVDB's fork: tick order is log order.
 }
 
 func (impl *timeTickAppendInterceptor) Name() string {
@@ -67,6 +69,8 @@ func (impl *timeTickAppendInterceptor) DoAppend(ctx context.Context, msg message
 	var txnSession *txn.TxnSession
 	var immutableMsg message.ImmutableMessage
 	if msg.MessageType() != message.MessageTypeTimeTick {
+		ctx = impl.enterSequence(ctx, msg) // ACVDB's fork: acvdb_batch.go.
+		defer walimpls.LeaveSequence(ctx)
 		var acker *ack.Acker
 		if msg, acker, err = stampTimeTick(ctx, ackManager, msg); err != nil {
 			return nil, err
