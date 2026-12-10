@@ -1,0 +1,363 @@
+package acvdb
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"os"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/cockroachdb/errors"
+	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
+	"go.uber.org/zap"
+
+	"github.com/milvus-io/milvus/pkg/v2/log"
+	"github.com/milvus-io/milvus/pkg/v2/streaming/walimpls/impls/kafka"
+	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
+)
+
+// The side reader: what a replica has received.  With acks=all and
+// min.insync.replicas = every replica, the WAL's owner gets a write's ack
+// only once every replica's broker has it, so the broker on this host
+// holds every completed write.  Consumers see only up to its high
+// watermark, which lags; a Fetch as replica id -3 (FUTURE_LOCAL_REPLICA_ID)
+// reads up to the log's end.  The sequencer (walimpls.Sequencer) puts the
+// log in tick order, so the log's prefix up to any tick holds every write
+// at or below it.  The reader decodes each watched vchannel's writes into
+// its pending log, pruned at the delegator's tsafe; applying still follows
+// the owner's stream.
+
+// LocalKafkaEnv names this host's Kafka broker (host:port), whose log the
+// side reader reads.
+const LocalKafkaEnv = "ACVDB_LOCAL_KAFKA"
+
+const (
+	futureLocalReplicaID = -3
+	fetchMaxBytes        = 16 << 20
+	idlePoll             = time.Millisecond
+)
+
+var (
+	readersMu sync.Mutex
+	readers   = make(map[string]*sideReader) // by pchannel
+)
+
+type watched struct {
+	log   *pendingLog
+	tsafe func() uint64
+}
+
+// sideReader reads one pchannel's topic from the local broker.
+type sideReader struct {
+	topic  string
+	broker string
+	client *kgo.Client
+	cancel context.CancelFunc
+	wake   chan struct{}
+
+	mu       sync.Mutex
+	vchans   map[string]*watched
+	received uint64 // the newest tick read
+	// A new vchannel is watched: read the log again from its start.
+	restart bool
+	// Fetches are numbered as sent; caughtUp is the newest one that read
+	// to the log's end, and done is closed (and replaced) when it moves.
+	sent, caughtUp uint64
+	done           chan struct{}
+}
+
+// Watch starts reading vchannel's received writes, keyed by pkField,
+// dropping those at or below tsafe().  It fails if LocalKafkaEnv is unset.
+func Watch(vchannel string, pkField int64, tsafe func() uint64) error {
+	broker := os.Getenv(LocalKafkaEnv)
+	if broker == "" {
+		return errors.Newf("acvdb: %s is unset", LocalKafkaEnv)
+	}
+	pchannel := funcutil.ToPhysicalChannel(vchannel)
+	readersMu.Lock()
+	defer readersMu.Unlock()
+	r, ok := readers[pchannel]
+	if !ok {
+		var err error
+		if r, err = newSideReader(broker, pchannel); err != nil {
+			return err
+		}
+		readers[pchannel] = r
+	}
+	r.mu.Lock()
+	r.vchans[vchannel] = &watched{log: newPendingLog(pkField), tsafe: tsafe}
+	r.restart = true
+	r.mu.Unlock()
+	return nil
+}
+
+// Unwatch stops reading vchannel, and its pchannel once nothing on it is
+// watched.
+func Unwatch(vchannel string) {
+	pchannel := funcutil.ToPhysicalChannel(vchannel)
+	readersMu.Lock()
+	defer readersMu.Unlock()
+	r, ok := readers[pchannel]
+	if !ok {
+		return
+	}
+	r.mu.Lock()
+	delete(r.vchans, vchannel)
+	empty := len(r.vchans) == 0
+	r.mu.Unlock()
+	if empty {
+		r.cancel()
+		delete(readers, pchannel)
+	}
+}
+
+// Snapshot returns what this host has received of vchannel: its writes
+// past tsafe and the newest tick read (at least tsafe).  It first waits for
+// a fetch sent after the call to reach the log's end, so every write
+// completed before the call is included.
+func Snapshot(ctx context.Context, vchannel string, tsafe uint64) ([]Write, uint64, error) {
+	readersMu.Lock()
+	r, ok := readers[funcutil.ToPhysicalChannel(vchannel)]
+	readersMu.Unlock()
+	if !ok {
+		return nil, 0, errors.Newf("acvdb: %s isn't watched", vchannel)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	target := r.sent + 1
+	select {
+	case r.wake <- struct{}{}:
+	default:
+	}
+	for r.caughtUp < target {
+		done := r.done
+		r.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			r.mu.Lock()
+			return nil, 0, ctx.Err()
+		case <-done:
+		}
+		r.mu.Lock()
+	}
+	w, ok := r.vchans[vchannel]
+	if !ok {
+		return nil, 0, errors.Newf("acvdb: %s isn't watched", vchannel)
+	}
+	return w.log.since(tsafe), max(r.received, tsafe), nil
+}
+
+func newSideReader(broker, topic string) (*sideReader, error) {
+	client, err := kgo.NewClient(kgo.SeedBrokers(broker))
+	if err != nil {
+		return nil, errors.Wrap(err, "acvdb: side reader client")
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	r := &sideReader{
+		topic:  topic,
+		broker: broker,
+		client: client,
+		cancel: cancel,
+		wake:   make(chan struct{}, 1),
+		vchans: make(map[string]*watched),
+		done:   make(chan struct{}),
+	}
+	go r.run(ctx)
+	return r, nil
+}
+
+// run fetches from the local broker until ctx ends: at once again after a
+// fetch with records, else after idlePoll or a Snapshot's wake.
+func (r *sideReader) run(ctx context.Context) {
+	defer r.client.Close()
+	logger := log.With(zap.String("topic", r.topic))
+	var topicID [16]byte
+	var broker *kgo.Broker
+	var offset int64
+	for ctx.Err() == nil {
+		if broker == nil {
+			var err error
+			if topicID, broker, err = r.metadata(ctx); err != nil {
+				logger.Warn("acvdb: side reader metadata", zap.Error(err))
+				r.sleep(ctx, 100*time.Millisecond)
+				continue
+			}
+		}
+		r.mu.Lock()
+		if r.restart {
+			// Rebuild every pending log, since one being watched
+			// missed what was read before.
+			offset, r.restart = 0, false
+			for _, w := range r.vchans {
+				w.log = newPendingLog(w.log.pkField)
+			}
+		}
+		r.sent++
+		seq := r.sent
+		r.mu.Unlock()
+		next, complete, err := r.fetch(ctx, broker, topicID, offset)
+		if err != nil {
+			logger.Warn("acvdb: side reader fetch", zap.Int64("offset", offset), zap.Error(err))
+			r.sleep(ctx, 100*time.Millisecond)
+			continue
+		}
+		read := next != offset
+		r.mu.Lock()
+		if !r.restart {
+			offset = next
+		}
+		r.mu.Unlock()
+		if complete {
+			r.mu.Lock()
+			r.caughtUp = seq
+			close(r.done)
+			r.done = make(chan struct{})
+			r.mu.Unlock()
+		}
+		if !read {
+			r.sleep(ctx, idlePoll)
+		}
+	}
+}
+
+func (r *sideReader) sleep(ctx context.Context, d time.Duration) {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+	case <-r.wake:
+	case <-t.C:
+	}
+}
+
+// metadata returns the topic's id, which Fetch names it by, and the local
+// broker by its node id: the address it was given as, or the only one.
+func (r *sideReader) metadata(ctx context.Context) ([16]byte, *kgo.Broker, error) {
+	req := kmsg.NewPtrMetadataRequest()
+	t := kmsg.NewMetadataRequestTopic()
+	t.Topic = kmsg.StringPtr(r.topic)
+	req.Topics = append(req.Topics, t)
+	resp, err := req.RequestWith(ctx, r.client)
+	if err != nil {
+		return [16]byte{}, nil, err
+	}
+	if len(resp.Topics) != 1 {
+		return [16]byte{}, nil, errors.Newf("metadata has %d topics", len(resp.Topics))
+	}
+	if err := kerr.ErrorForCode(resp.Topics[0].ErrorCode); err != nil {
+		return [16]byte{}, nil, err
+	}
+	for _, b := range resp.Brokers {
+		if net.JoinHostPort(b.Host, strconv.Itoa(int(b.Port))) == r.broker || len(resp.Brokers) == 1 {
+			return resp.Topics[0].TopicID, r.client.Broker(int(b.NodeID)), nil
+		}
+	}
+	return [16]byte{}, nil, errors.Newf("no broker at %s", r.broker)
+}
+
+// fetch reads the local broker's log from offset to at most its end, takes
+// in the records read, and returns the next offset and whether the
+// response reached the log's end.
+func (r *sideReader) fetch(ctx context.Context, broker *kgo.Broker, topicID [16]byte, offset int64) (int64, bool, error) {
+	req := kmsg.NewPtrFetchRequest()
+	req.ReplicaID = futureLocalReplicaID
+	req.ReplicaState.ID = futureLocalReplicaID
+	req.ReplicaState.Epoch = -1
+	req.MaxWaitMillis = 0
+	req.MinBytes = 0
+	req.MaxBytes = fetchMaxBytes
+	req.SessionEpoch = -1 // no fetch session
+	t := kmsg.NewFetchRequestTopic()
+	t.Topic = r.topic
+	t.TopicID = topicID
+	p := kmsg.NewFetchRequestTopicPartition()
+	p.Partition = 0
+	p.FetchOffset = offset
+	p.PartitionMaxBytes = fetchMaxBytes
+	t.Partitions = append(t.Partitions, p)
+	req.Topics = append(req.Topics, t)
+
+	resp, err := req.RequestWith(ctx, broker)
+	if err != nil {
+		return offset, false, err
+	}
+	if err := kerr.ErrorForCode(resp.ErrorCode); err != nil {
+		return offset, false, err
+	}
+	if len(resp.Topics) != 1 || len(resp.Topics[0].Partitions) != 1 {
+		return offset, false, errors.New("unexpected fetch response shape")
+	}
+	rp := &resp.Topics[0].Partitions[0]
+	if rp.ErrorCode == kerr.OffsetOutOfRange.Code && offset < rp.LogStartOffset {
+		// Retention dropped the log's start: long applied.
+		return rp.LogStartOffset, false, nil
+	}
+	fp, _ := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{
+		Offset:    offset,
+		Topic:     r.topic,
+		Partition: 0,
+	}, rp, kgo.DefaultDecompressor(), nil)
+	if fp.Err != nil {
+		return offset, false, fp.Err
+	}
+	for _, rec := range fp.Records {
+		if err := r.take(rec); err != nil {
+			return offset, false, err
+		}
+		offset = rec.Offset + 1
+	}
+	r.prune()
+	return offset, len(rp.RecordBatches) < fetchMaxBytes, nil
+}
+
+// take decodes one record into the watched vchannels' pending logs.
+func (r *sideReader) take(rec *kgo.Record) error {
+	properties := make(map[string]string, len(rec.Headers))
+	for _, h := range rec.Headers {
+		properties[h.Key] = string(h.Value)
+	}
+	msgs, err := kafka.UnpackRecord(rec.Offset, properties, rec.Value)
+	if err != nil {
+		return err
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, msg := range msgs {
+		r.received = max(r.received, msg.TimeTick())
+		if w, ok := r.vchans[msg.VChannel()]; ok {
+			w.log.add(msg)
+		}
+	}
+	return nil
+}
+
+func (r *sideReader) prune() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, w := range r.vchans {
+		w.log.prune(w.tsafe())
+	}
+}
+
+// DriftBudgetEnv sets ε for approximate searches (the run's drift_budget):
+// a streaming node with it set watches its delegators' received writes and
+// serves searches at consistency level Customized approximately.
+const DriftBudgetEnv = "ACVDB_DRIFT_BUDGET"
+
+// DriftBudget is DriftBudgetEnv's ε; ok is false if it is unset.  A value
+// that isn't a non-negative number panics at startup.
+func DriftBudget() (epsilon float64, ok bool) {
+	s := os.Getenv(DriftBudgetEnv)
+	if s == "" {
+		return 0, false
+	}
+	epsilon, err := strconv.ParseFloat(s, 64)
+	if err != nil || epsilon < 0 {
+		panic(fmt.Sprintf("acvdb: %s=%q is not a non-negative number", DriftBudgetEnv, s))
+	}
+	return epsilon, true
+}

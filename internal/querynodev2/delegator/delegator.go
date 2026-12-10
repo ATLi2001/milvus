@@ -194,6 +194,8 @@ type shardDelegator struct {
 	latestRequiredMVCCTimeTick *atomic.Uint64
 
 	leaderViewUpdatedCallback func(channel string)
+
+	approx bool // ACVDB's fork: acvdb_approx.go.
 }
 
 // getLogger returns the zap logger with pre-defined shard attributes.
@@ -416,6 +418,10 @@ func (sd *shardDelegator) Search(ctx context.Context, req *querypb.SearchRequest
 			zap.Strings("reqChannels", req.GetDmlChannels()),
 		)
 		return nil, merr.WrapErrChannelMisrouted(sd.vchannelName, fmt.Sprintf("request channels %v", req.GetDmlChannels()))
+	}
+
+	if sd.isApprox(req.GetReq().GetConsistencyLevel()) {
+		return sd.searchApprox(ctx, req) // ACVDB's fork: acvdb_approx.go.
 	}
 
 	req.Req.GuaranteeTimestamp = sd.speedupGuranteeTS(
@@ -1221,6 +1227,7 @@ func (sd *shardDelegator) Close() {
 	sd.tsCond.LockAndBroadcast()
 	sd.tsCond.L.Unlock()
 	sd.lifetime.Wait()
+	sd.stopApprox() // ACVDB's fork.
 
 	// Mark distribution closed before refunding candidates so stale updates are ignored.
 	sd.distribution.Close()
@@ -1391,6 +1398,7 @@ func NewShardDelegator(ctx context.Context, collectionID UniqueID, replicaID Uni
 	}
 
 	sd.tsCond = syncutil.NewContextCond(&sync.Mutex{})
+	sd.startApprox() // ACVDB's fork: acvdb_approx.go.
 	paramtable.Get().Watch(paramtable.Get().QueryNodeCfg.DelegatorPostLoadConcurrencyFactor.Key, postLoadConfigHandler)
 	log.Info("finish build new shardDelegator")
 	return sd, nil

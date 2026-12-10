@@ -57,30 +57,36 @@ func packRecord(msgs []message.MutableMessage) ([]byte, error) {
 // unpackRecord returns a record's messages from start on: its one message,
 // or a packed record's, in order.
 func unpackRecord(msg *kafka.Message, start kafkaID) ([]message.ImmutableMessage, error) {
-	packed := false
 	properties := make(map[string]string, len(msg.Headers))
 	for _, header := range msg.Headers {
-		if header.Key == packedHeader {
-			packed = true
-		}
 		properties[header.Key] = string(header.Value)
 	}
-	offset := msg.TopicPartition.Offset
-	if !packed {
-		id := kafkaID{offset: offset}
+	return unpackValue(int64(msg.TopicPartition.Offset), properties, msg.Value, start)
+}
+
+// UnpackRecord returns the messages of the record at offset, with headers
+// properties and value, as the scanner reads them.  It is for readers of
+// the topic other than the scanner (pkg/acvdb's side reader).
+func UnpackRecord(offset int64, properties map[string]string, value []byte) ([]message.ImmutableMessage, error) {
+	return unpackValue(offset, properties, value, kafkaID{})
+}
+
+func unpackValue(offset int64, properties map[string]string, value []byte, start kafkaID) ([]message.ImmutableMessage, error) {
+	if _, packed := properties[packedHeader]; !packed {
+		id := kafkaID{offset: kafka.Offset(offset)}
 		if id.LT(start) {
 			return nil, nil
 		}
-		return []message.ImmutableMessage{message.NewImmutableMesasge(id, msg.Value, properties)}, nil
+		return []message.ImmutableMessage{message.NewImmutableMesasge(id, value, properties)}, nil
 	}
 
 	body := &messagespb.TxnMessageBody{}
-	if err := proto.Unmarshal(msg.Value, body); err != nil {
+	if err := proto.Unmarshal(value, body); err != nil {
 		return nil, errors.Wrapf(err, "unpack kafka record at offset %d", offset)
 	}
 	msgs := make([]message.ImmutableMessage, 0, len(body.Messages))
 	for i, m := range body.Messages {
-		id := kafkaID{offset: offset, index: int64(i)}
+		id := kafkaID{offset: kafka.Offset(offset), index: int64(i)}
 		if id.LT(start) {
 			continue
 		}
