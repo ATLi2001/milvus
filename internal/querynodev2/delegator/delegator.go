@@ -647,6 +647,11 @@ func (sd *shardDelegator) Query(ctx context.Context, req *querypb.QueryRequest) 
 		)
 		return nil, merr.WrapErrChannelMisrouted(sd.vchannelName, fmt.Sprintf("request channels %v", req.GetDmlChannels()))
 	}
+	if sd.isApprox(req.GetReq().GetConsistencyLevel()) {
+		if err := sd.approxGet(ctx, req.Req); err != nil { // ACVDB's fork: acvdb_approx.go.
+			return nil, err
+		}
+	}
 
 	req.Req.GuaranteeTimestamp = sd.speedupGuranteeTS(
 		ctx,

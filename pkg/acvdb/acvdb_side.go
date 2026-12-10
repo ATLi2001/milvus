@@ -13,6 +13,7 @@ import (
 	"github.com/twmb/franz-go/pkg/kerr"
 	"github.com/twmb/franz-go/pkg/kgo"
 	"github.com/twmb/franz-go/pkg/kmsg"
+	"go.uber.org/atomic"
 	"go.uber.org/zap"
 
 	"github.com/milvus-io/milvus/pkg/v2/log"
@@ -39,6 +40,7 @@ const (
 	futureLocalReplicaID = -3
 	fetchMaxBytes        = 16 << 20
 	idlePoll             = time.Millisecond
+	countsEvery          = 10 * time.Second
 )
 
 var (
@@ -178,7 +180,12 @@ func (r *sideReader) run(ctx context.Context) {
 	var topicID [16]byte
 	var broker *kgo.Broker
 	var offset int64
+	lastLog := time.Now()
 	for ctx.Err() == nil {
+		if time.Since(lastLog) >= countsEvery {
+			logCounts()
+			lastLog = time.Now()
+		}
 		if broker == nil {
 			var err error
 			if topicID, broker, err = r.metadata(ctx); err != nil {
@@ -360,4 +367,22 @@ func DriftBudget() (epsilon float64, ok bool) {
 		panic(fmt.Sprintf("acvdb: %s=%q is not a non-negative number", DriftBudgetEnv, s))
 	}
 	return epsilon, true
+}
+
+// Approximate searches served, and of those, ones held by the gate at
+// least once; the side readers log them every countsEvery.
+var searches, held atomic.Uint64
+
+func logCounts() {
+	if n := searches.Load(); n > 0 {
+		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()))
+	}
+}
+
+// CountSearch counts an approximate search, held or answered at once.
+func CountSearch(wasHeld bool) {
+	searches.Inc()
+	if wasHeld {
+		held.Inc()
+	}
 }

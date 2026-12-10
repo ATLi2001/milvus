@@ -2,6 +2,7 @@ package delegator
 
 import (
 	"context"
+	"sort"
 
 	"go.uber.org/zap"
 
@@ -48,25 +49,67 @@ func (sd *shardDelegator) isApprox(level commonpb.ConsistencyLevel) bool {
 	return sd.approx && level == commonpb.ConsistencyLevel_Customized
 }
 
-// searchApprox runs an approximate search at tsafe, without waiting, and
-// traces what this host had received when it began.  (No gate yet: it
-// reads as Eventually does.)
+// searchApprox runs an approximate search.  It snapshots what this host
+// has received once, and runs at tsafe if nothing received is pending
+// there; otherwise it waits for tsafe to pass the pending writes (the
+// strictest gate: exact at received).  It runs at most at received, so
+// the read traced is the one at its MVCC timestamp.
 func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error) {
+	writes, received, err := acvdb.Snapshot(ctx, sd.vchannelName, sd.GetTSafe())
+	if err != nil {
+		return nil, err
+	}
+	held := false
+	for {
+		mvcc := min(sd.GetTSafe(), received)
+		if pending := pendingAfter(writes, mvcc); len(pending) > 0 {
+			held = true
+			if err := sd.waitApplied(ctx, pending[len(pending)-1].Tick); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		req.Req.MvccTimestamp = mvcc
+		sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, req.GetReq().GetPartitionIDs()...)
+		if err != nil {
+			return nil, err
+		}
+		defer sd.distribution.Unpin(version)
+		results, err := sd.search(ctx, req, sealed, growing, sealedRowCount)
+		if err != nil {
+			return nil, err
+		}
+		acvdb.CountSearch(held)
+		acvdb.LogRead(ctx, "search", mvcc, received)
+		return results, nil
+	}
+}
+
+// approxGet makes a get exact at what this host has received when it
+// began: it waits for tsafe to pass every write received and pending.
+func (sd *shardDelegator) approxGet(ctx context.Context, req *internalpb.RetrieveRequest) error {
 	tsafe := sd.GetTSafe()
-	_, received, err := acvdb.Snapshot(ctx, sd.vchannelName, tsafe)
+	writes, _, err := acvdb.Snapshot(ctx, sd.vchannelName, tsafe)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	req.Req.MvccTimestamp = tsafe
-	sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, req.GetReq().GetPartitionIDs()...)
-	if err != nil {
-		return nil, err
+	req.GuaranteeTimestamp = tsafe
+	if len(writes) > 0 {
+		req.GuaranteeTimestamp = writes[len(writes)-1].Tick
 	}
-	defer sd.distribution.Unpin(version)
-	results, err := sd.search(ctx, req, sealed, growing, sealedRowCount)
-	if err != nil {
-		return nil, err
-	}
-	acvdb.LogRead(ctx, "search", tsafe, received)
-	return results, nil
+	return nil
+}
+
+// waitApplied waits for tsafe to reach tick, asking the WAL's owner for
+// time ticks up to it.
+func (sd *shardDelegator) waitApplied(ctx context.Context, tick uint64) error {
+	sd.updateLatestRequiredMVCCTimestamp(tick)
+	_, err := sd.waitTSafe(ctx, tick)
+	return err
+}
+
+// pendingAfter returns the writes, in tick order, past mvcc.
+func pendingAfter(writes []acvdb.Write, mvcc uint64) []acvdb.Write {
+	i := sort.Search(len(writes), func(i int) bool { return writes[i].Tick > mvcc })
+	return writes[i:]
 }
