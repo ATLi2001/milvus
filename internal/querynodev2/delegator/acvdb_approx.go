@@ -237,7 +237,10 @@ func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb
 	if err != nil {
 		return nil, err
 	}
-	plan.OutputFieldIds = []int64{pk.GetFieldID(), field}
+	// The workers' reducer needs the timestamp field, as the proxy's
+	// queries ask for it.
+	outputs := []int64{pk.GetFieldID(), field, common.TimeStampField}
+	plan.OutputFieldIds = outputs
 	plan.GetQuery().Limit = typeutil.Unlimited
 	blob, err := proto.Marshal(plan)
 	if err != nil {
@@ -251,7 +254,7 @@ func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb
 			CollectionID:       search.GetCollectionID(),
 			PartitionIDs:       search.GetPartitionIDs(),
 			SerializedExprPlan: blob,
-			OutputFieldsId:     []int64{pk.GetFieldID(), field},
+			OutputFieldsId:     outputs,
 			MvccTimestamp:      search.GetMvccTimestamp(),
 			GuaranteeTimestamp: search.GetMvccTimestamp(),
 			TimeoutTimestamp:   search.GetTimeoutTimestamp(),
