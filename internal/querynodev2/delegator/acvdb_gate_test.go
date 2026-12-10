@@ -103,7 +103,7 @@ func TestGateFailure(t *testing.T) {
 	merged := result([]int64{10, 11}, []float32{0.9, 0.8})
 	applied := map[int64][]float32{1: {0.85, 0}, 2: {0.1, 0}}
 	check := func(pending []acvdb.Write, epsilon float64) uint64 {
-		return gateFailure(merged, q, 2, pendingKeys(pending), applied, pending, gateField, ip, epsilon, false)
+		return gateFailure(merged, q, 2, pendingKeys(pending), applied, pending, gateField, ip, epsilon)
 	}
 
 	// A relevant key (applied 0.85 ≥ τ) moving by 0.05.
@@ -131,12 +131,8 @@ func TestGateFailure(t *testing.T) {
 	// Below k results, τ is -Inf: every key is relevant.
 	merged = result([]int64{10}, []float32{0.9})
 	require.Equal(t, uint64(5), check([]acvdb.Write{upsert(5, 2, 0.5, 0)}, 0.01))
-	// everyKey does the same at k results.
-	merged = result([]int64{10, 11}, []float32{0.9, 0.8})
-	pending := []acvdb.Write{upsert(5, 2, 0.5, 0)}
-	require.Equal(t, uint64(5), gateFailure(merged, q, 2, pendingKeys(pending), applied, pending, gateField, ip, 0.01, true))
 	// An insert without the searched field can't be scored.
-	pending = []acvdb.Write{{Tick: 9, Versions: []acvdb.Version{{PK: 2, Vectors: map[int64][]float32{}}}}}
+	pending := []acvdb.Write{{Tick: 9, Versions: []acvdb.Version{{PK: 2, Vectors: map[int64][]float32{}}}}}
 	require.Equal(t, uint64(9), check(pending, 1))
 }
 
@@ -152,6 +148,9 @@ func TestHideKeys(t *testing.T) {
 	require.NoError(t, err)
 	req := &internalpb.SearchRequest{SerializedExprPlan: blob, MetricType: metric.L2}
 	require.NoError(t, approxSearchable(req))
+	req.IgnoreGrowing = true
+	require.ErrorContains(t, approxSearchable(req), "growing segments")
+	req.IgnoreGrowing = false
 
 	require.NoError(t, hideKeys(req, helper, pk.GetName(), []int64{3, 5}))
 	require.Equal(t, common.PkFilterNoPkFilter, req.GetPkFilter())

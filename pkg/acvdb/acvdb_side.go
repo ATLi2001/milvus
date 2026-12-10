@@ -3,6 +3,7 @@ package acvdb
 import (
 	"context"
 	"fmt"
+	"math"
 	"net"
 	"os"
 	"strconv"
@@ -93,6 +94,7 @@ func Watch(vchannel string, pkField int64, tsafe func() uint64) error {
 	r.mu.Lock()
 	r.vchans[vchannel] = &watched{log: newPendingLog(pkField), tsafe: tsafe}
 	r.restart = true
+	r.caughtUp = 0 // Pending snapshots must wait for the replay.
 	r.mu.Unlock()
 	return nil
 }
@@ -198,7 +200,7 @@ func (r *sideReader) run(ctx context.Context) {
 		if r.restart {
 			// Rebuild every pending log, since one being watched
 			// missed what was read before.
-			offset, r.restart = 0, false
+			offset, r.received, r.restart = 0, 0, false
 			for _, w := range r.vchans {
 				w.log = newPendingLog(w.log.pkField)
 			}
@@ -213,21 +215,24 @@ func (r *sideReader) run(ctx context.Context) {
 			continue
 		}
 		read := next != offset
-		r.mu.Lock()
-		if !r.restart {
-			offset = next
-		}
-		r.mu.Unlock()
+		offset = next
 		if complete {
-			r.mu.Lock()
-			r.caughtUp = seq
-			close(r.done)
-			r.done = make(chan struct{})
-			r.mu.Unlock()
+			r.markCaughtUp(seq)
 		}
 		if !read {
 			r.sleep(ctx, idlePoll)
 		}
+	}
+}
+
+// A watch added during this fetch needs its own replay to the end.
+func (r *sideReader) markCaughtUp(seq uint64) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if !r.restart {
+		r.caughtUp = seq
+		close(r.done)
+		r.done = make(chan struct{})
 	}
 }
 
@@ -303,7 +308,7 @@ func (r *sideReader) fetch(ctx context.Context, broker *kgo.Broker, topicID [16]
 		// Retention dropped the log's start: long applied.
 		return rp.LogStartOffset, false, nil
 	}
-	fp, _ := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{
+	fp, next := kgo.ProcessFetchPartition(kgo.ProcessFetchPartitionOpts{
 		Offset:    offset,
 		Topic:     r.topic,
 		Partition: 0,
@@ -315,10 +320,10 @@ func (r *sideReader) fetch(ctx context.Context, broker *kgo.Broker, topicID [16]
 		if err := r.take(rec); err != nil {
 			return offset, false, err
 		}
-		offset = rec.Offset + 1
 	}
 	r.prune()
-	return offset, len(rp.RecordBatches) < fetchMaxBytes, nil
+	// A nonempty fetch can stop at a segment boundary below the byte limit.
+	return next, len(rp.RecordBatches) == 0, nil
 }
 
 // take decodes one record into the watched vchannels' pending logs.
@@ -363,8 +368,8 @@ func DriftBudget() (epsilon float64, ok bool) {
 		return 0, false
 	}
 	epsilon, err := strconv.ParseFloat(s, 64)
-	if err != nil || epsilon < 0 {
-		panic(fmt.Sprintf("acvdb: %s=%q is not a non-negative number", DriftBudgetEnv, s))
+	if err != nil || epsilon < 0 || math.IsNaN(epsilon) || math.IsInf(epsilon, 0) {
+		panic(fmt.Sprintf("acvdb: %s=%q must be finite and non-negative", DriftBudgetEnv, s))
 	}
 	return epsilon, true
 }

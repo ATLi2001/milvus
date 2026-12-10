@@ -150,10 +150,9 @@ func appliedResult(queries [][]float32, k int64, keys []int64, applied map[int64
 // relevant if its applied score or any pending version's is at least τ,
 // or the result returned it; the search fails if a relevant key has a
 // pending version whose score differs from the applied one by more than
-// ε (a version absent on one side only differs by +Inf).  everyKey makes
-// every key relevant, as if τ were -Inf.
+// ε (a version absent on one side only differs by +Inf).
 func gateFailure(merged *schemapb.SearchResultData, queries [][]float32, k int64, keys []int64,
-	applied map[int64][]float32, pending []acvdb.Write, field int64, score scorer, epsilon float64, everyKey bool,
+	applied map[int64][]float32, pending []acvdb.Write, field int64, score scorer, epsilon float64,
 ) uint64 {
 	type version struct {
 		vector []float32 // nil: deleted
@@ -188,7 +187,7 @@ func gateFailure(merged *schemapb.SearchResultData, queries [][]float32, k int64
 			n = merged.GetTopks()[qi]
 		}
 		tau := absent
-		if n >= k && !everyKey {
+		if n >= k {
 			tau = merged.GetScores()[offset+k-1]
 		}
 		returned := make(map[int64]bool, n)
@@ -199,19 +198,14 @@ func gateFailure(merged *schemapb.SearchResultData, queries [][]float32, k int64
 		for _, pk := range keys {
 			a := scoreOf(q, applied[pk])
 			relevant := returned[pk] || a >= tau
-			bs := make([]float32, len(versions[pk]))
-			for i, v := range versions[pk] {
-				bs[i] = scoreOf(q, v.vector)
-				relevant = relevant || bs[i] >= tau
+			exceedsBudget := false
+			for _, v := range versions[pk] {
+				b := scoreOf(q, v.vector)
+				relevant = relevant || b >= tau
+				exceedsBudget = exceedsBudget || !within(a, b, epsilon)
 			}
-			if !relevant {
-				continue
-			}
-			for _, b := range bs {
-				if !within(a, b, epsilon) {
-					fail = max(fail, versions[pk][len(versions[pk])-1].tick)
-					break
-				}
+			if relevant && exceedsBudget {
+				fail = max(fail, versions[pk][len(versions[pk])-1].tick)
 			}
 		}
 	}

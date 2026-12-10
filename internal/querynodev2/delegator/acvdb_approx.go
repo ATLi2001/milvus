@@ -27,8 +27,8 @@ import (
 // Approximate consistency (ACVDB's fork; docs/milvus.md there, change 5).
 // A streaming node started with acvdb.DriftBudgetEnv serves searches at
 // consistency level Customized, which ACVDB's client sends for "approx",
-// from its own state at once: within ε of a search at what this host has
-// received, the writes in its local broker's log (acvdb.Snapshot).
+// within ε of a search at the state received in the local broker's log
+// (acvdb.Snapshot). A failing gate waits for the relevant writes to apply.
 
 // startApprox watches the vchannel's received writes if this node serves
 // approximate searches.
@@ -108,6 +108,9 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 // grouped and iterator searches, output fields, filters, and metrics it
 // can't score.
 func approxSearchable(req *internalpb.SearchRequest) error {
+	if req.GetIgnoreGrowing() {
+		return merr.WrapErrParameterInvalidMsg("approximate searches require growing segments")
+	}
 	if req.GetIsAdvanced() || req.GetIsIterator() || req.GetGroupByFieldId() > 0 || len(req.GetOutputFieldsId()) > 0 {
 		return merr.WrapErrParameterInvalidMsg("approximate searches can't be hybrid, grouped, iterators or have output fields")
 	}
@@ -186,7 +189,7 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon, false)
+	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon)
 	return []*internalpb.SearchResults{merged}, fail, nil
 }
 
@@ -287,8 +290,8 @@ func keyList(keys []int64) string {
 	return "[" + strings.Join(parts, ",") + "]"
 }
 
-// approxGet makes a get exact at what this host has received when it
-// began: it waits for tsafe to pass every write received and pending.
+// approxGet sets a lower bound on the read timestamp so the get includes
+// every pending write in the snapshot.
 func (sd *shardDelegator) approxGet(ctx context.Context, req *internalpb.RetrieveRequest) error {
 	tsafe := sd.GetTSafe()
 	writes, _, err := acvdb.Snapshot(ctx, sd.vchannelName, tsafe)

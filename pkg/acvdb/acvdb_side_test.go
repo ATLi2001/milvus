@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/twmb/franz-go/pkg/kgo"
+	"github.com/twmb/franz-go/pkg/kmsg"
 	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus/pkg/v2/streaming/util/message"
@@ -34,7 +36,21 @@ func TestSideReader(t *testing.T) {
 	o, err := registry.MustGetBuilder(message.WALNameKafka).Build()
 	require.NoError(t, err)
 	defer o.Close()
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	// Force segment rolls well below fetchMaxBytes.
+	client, err := kgo.NewClient(kgo.SeedBrokers(os.Getenv(LocalKafkaEnv)))
+	require.NoError(t, err)
+	defer client.Close()
+	create := kmsg.NewPtrCreateTopicsRequest()
+	create.Topics = []kmsg.CreateTopicsRequestTopic{{
+		Topic: pchannel, NumPartitions: 1, ReplicationFactor: 1,
+		Configs: []kmsg.CreateTopicsRequestTopicConfig{{Name: "segment.bytes", Value: kmsg.StringPtr("1024")}},
+	}}
+	created, err := create.RequestWith(ctx, client)
+	require.NoError(t, err)
+	require.Len(t, created.Topics, 1)
+	require.Zero(t, created.Topics[0].ErrorCode)
 	w, err := o.Open(ctx, &walimpls.OpenOption{Channel: types.PChannelInfo{Name: pchannel, AccessMode: types.AccessModeRW}})
 	require.NoError(t, err)
 	defer w.Close()
@@ -43,8 +59,21 @@ func TestSideReader(t *testing.T) {
 		_, err := w.Append(ctx, msg)
 		require.NoError(t, err)
 	}
-	// Written before the reader starts: still read, from the log's start.
+	// Fill several segments before starting the reader. These writes belong
+	// to an unwatched channel and precede the first watched write.
+	for i := range 32 {
+		appendAt(1, pchannel+"_3v0", int64(i))
+	}
 	appendAt(5, vchannel, 1)
+
+	reader := &sideReader{client: client, broker: os.Getenv(LocalKafkaEnv), topic: pchannel}
+	topicID, broker, err := reader.metadata(ctx)
+	require.NoError(t, err)
+	next, complete, err := reader.fetch(ctx, broker, topicID, 0)
+	require.NoError(t, err)
+	require.Positive(t, next)
+	require.Less(t, next, int64(33))
+	require.False(t, complete)
 
 	tsafe := atomic.NewUint64(0)
 	require.NoError(t, Watch(vchannel, testPK, tsafe.Load))
@@ -75,4 +104,61 @@ func TestSideReader(t *testing.T) {
 	writes, _, err = Snapshot(ctx, vchannel, tsafe.Load())
 	require.NoError(t, err)
 	require.Len(t, writes, 10)
+}
+
+func TestSnapshotWaitsForReplay(t *testing.T) {
+	const topic = "snapshot-replay"
+	vchannel := topic + "_1v0"
+	tsafe := func() uint64 { return 0 }
+	r := &sideReader{
+		vchans:   map[string]*watched{vchannel: {log: newPendingLog(testPK), tsafe: tsafe}},
+		sent:     1,
+		caughtUp: 1,
+		done:     make(chan struct{}),
+		wake:     make(chan struct{}, 1),
+	}
+	readersMu.Lock()
+	readers[topic] = r
+	readersMu.Unlock()
+	t.Cleanup(func() {
+		readersMu.Lock()
+		delete(readers, topic)
+		readersMu.Unlock()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	type snapshot struct {
+		writes   []Write
+		received uint64
+		err      error
+	}
+	result := make(chan snapshot, 1)
+	go func() {
+		writes, received, err := Snapshot(ctx, vchannel, 0)
+		result <- snapshot{writes, received, err}
+	}()
+	select {
+	case <-r.wake:
+	case <-ctx.Done():
+		t.Fatal("snapshot did not request a fetch")
+	}
+	r.mu.Lock()
+	r.sent++
+	r.mu.Unlock()
+	t.Setenv(LocalKafkaEnv, "unused:9092")
+	require.NoError(t, Watch(topic+"_2v0", testPK, tsafe))
+	r.markCaughtUp(2) // The fetch sent before Watch completes.
+	require.Zero(t, r.caughtUp)
+
+	r.mu.Lock()
+	r.restart = false
+	r.sent++
+	r.received = 7
+	r.vchans[vchannel].log.push(Write{Tick: 7})
+	r.mu.Unlock()
+	r.markCaughtUp(3)
+	got := <-result
+	require.NoError(t, got.err)
+	require.Equal(t, uint64(7), got.received)
+	require.Equal(t, []Write{{Tick: 7}}, got.writes)
 }
