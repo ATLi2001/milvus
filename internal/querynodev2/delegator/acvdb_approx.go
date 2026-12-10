@@ -15,8 +15,6 @@ import (
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
-	"github.com/milvus-io/milvus/internal/querynodev2/segments"
-	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
@@ -183,25 +181,10 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	extra := &internalpb.SearchResults{
-		Status:     merr.Success(),
-		MetricType: r.Req.GetMetricType(),
-		NumQueries: nq,
-		TopK:       k,
-		ResultData: appliedResult(queries, k, keys, applied, score),
-	}
-	merged, err := segments.ReduceSearchResults(ctx, append(results, extra),
-		reduce.NewReduceSearchResultInfo(nq, k).WithMetricType(r.Req.GetMetricType()))
+	extra := appliedResults(r.Req.GetMetricType(), appliedResult(queries, k, keys, applied, score))
+	merged, data, err := mergeResults(ctx, append(results, extra), r.Req.GetMetricType(), nq, k)
 	if err != nil {
 		return nil, 0, err
-	}
-	decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{merged})
-	if err != nil {
-		return nil, 0, err
-	}
-	data := &schemapb.SearchResultData{}
-	if len(decoded) > 0 {
-		data = decoded[0]
 	}
 	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon, false)
 	return []*internalpb.SearchResults{merged}, fail, nil

@@ -1,6 +1,7 @@
 package delegator
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"testing"
@@ -69,6 +70,20 @@ func TestAppliedResult(t *testing.T) {
 	require.Equal(t, []int64{2, 2}, data.GetTopks())
 	require.Equal(t, []int64{1, 3, 2, 3}, data.GetIds().GetIntId().GetData())
 	require.InDeltaSlice(t, []float32{0.9, 0.5, 0.9, 0.5}, data.GetScores(), 1e-6)
+}
+
+func TestMergeResults(t *testing.T) {
+	ip, _ := scorerFor(metric.IP)
+	queries := [][]float32{{1, 0}}
+	index := appliedResult(queries, 2, []int64{5, 6}, map[int64][]float32{5: {0.7, 0}, 6: {0.2, 0}}, ip)
+	hidden := appliedResult(queries, 2, []int64{1}, map[int64][]float32{1: {0.9, 0}}, ip)
+	merged, data, err := mergeResults(context.Background(), []*internalpb.SearchResults{
+		appliedResults(metric.IP, index), appliedResults(metric.IP, hidden),
+	}, metric.IP, 1, 2)
+	require.NoError(t, err)
+	require.NotNil(t, merged.GetCostAggregation())
+	require.Equal(t, []int64{1, 5}, data.GetIds().GetIntId().GetData())
+	require.InDeltaSlice(t, []float32{0.9, 0.7}, data.GetScores(), 1e-6)
 }
 
 // result is a merged result for one query: ids at scores, best first.

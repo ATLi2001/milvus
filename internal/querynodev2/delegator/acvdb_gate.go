@@ -1,6 +1,7 @@
 package delegator
 
 import (
+	"context"
 	"encoding/binary"
 	"math"
 	"sort"
@@ -11,7 +12,11 @@ import (
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v2/acvdb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 )
 
@@ -218,4 +223,35 @@ func within(a, b float32, epsilon float64) bool {
 		return a == b
 	}
 	return math.Abs(float64(a)-float64(b)) <= epsilon
+}
+
+// appliedResults wraps appliedResult's data as a worker's search result.
+// The reducer reads every result's cost.
+func appliedResults(metricType string, data *schemapb.SearchResultData) *internalpb.SearchResults {
+	return &internalpb.SearchResults{
+		Status:          merr.Success(),
+		MetricType:      metricType,
+		NumQueries:      data.GetNumQueries(),
+		TopK:            data.GetTopK(),
+		ResultData:      data,
+		CostAggregation: &internalpb.CostAggregation{},
+	}
+}
+
+// mergeResults reduces the index's results and appliedResults' into one,
+// returning it both as sent and decoded.
+func mergeResults(ctx context.Context, results []*internalpb.SearchResults, metricType string, nq, k int64) (*internalpb.SearchResults, *schemapb.SearchResultData, error) {
+	merged, err := segments.ReduceSearchResults(ctx, results,
+		reduce.NewReduceSearchResultInfo(nq, k).WithMetricType(metricType))
+	if err != nil {
+		return nil, nil, err
+	}
+	decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{merged})
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(decoded) == 0 {
+		return merged, &schemapb.SearchResultData{}, nil
+	}
+	return merged, decoded[0], nil
 }
