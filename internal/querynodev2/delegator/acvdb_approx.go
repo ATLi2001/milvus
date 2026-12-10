@@ -67,13 +67,14 @@ func (sd *shardDelegator) isApprox(level commonpb.ConsistencyLevel) bool {
 // received, so the read traced is the one at its MVCC timestamp, and the
 // writes received and not yet applied there are pending.  The search
 // hides the pending keys from the index and scores them exactly at their
-// applied vectors (searchHidden); it passes only if no pending write
-// changes any query's score, and otherwise waits for tsafe to pass the
-// changed key's writes and tries again.
+// applied vectors (searchHidden); the post-search gate passes it unless a
+// relevant pending key's pending version differs by more than ε, and
+// otherwise it waits for tsafe to pass that key's writes and tries again.
 func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error) {
 	if err := approxSearchable(req.GetReq()); err != nil {
 		return nil, err
 	}
+	epsilon, _ := acvdb.DriftBudget()
 	writes, received, err := acvdb.Snapshot(ctx, sd.vchannelName, sd.GetTSafe())
 	if err != nil {
 		return nil, err
@@ -89,7 +90,7 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 			}
 			continue
 		}
-		results, fail, err := sd.searchHidden(ctx, req, mvcc, pending)
+		results, fail, err := sd.searchHidden(ctx, req, mvcc, pending, epsilon)
 		if err != nil {
 			return nil, err
 		}
@@ -138,7 +139,7 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 // index, merges in their applied versions' exact scores, and returns the
 // merged result and the gate's verdict (gateFailure).  The search and the
 // lookup of applied vectors run under one pin of the segments.
-func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write) ([]*internalpb.SearchResults, uint64, error) {
+func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64) ([]*internalpb.SearchResults, uint64, error) {
 	r := proto.Clone(req).(*querypb.SearchRequest)
 	r.Req.MvccTimestamp = mvcc
 	sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, r.GetReq().GetPartitionIDs()...)
@@ -202,8 +203,7 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if len(decoded) > 0 {
 		data = decoded[0]
 	}
-	// Until the post-search gate: every pending key must keep its score.
-	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, 0, true)
+	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon, false)
 	return []*internalpb.SearchResults{merged}, fail, nil
 }
 
