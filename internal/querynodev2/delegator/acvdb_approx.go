@@ -2,14 +2,27 @@ package delegator
 
 import (
 	"context"
+	"fmt"
 	"sort"
+	"strconv"
+	"strings"
 
+	"github.com/cockroachdb/errors"
 	"go.uber.org/zap"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
+	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
+	"github.com/milvus-io/milvus/internal/parser/planparserv2"
+	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
+	"github.com/milvus-io/milvus/internal/util/reduce"
 	"github.com/milvus-io/milvus/pkg/v2/acvdb"
+	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/util/merr"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
 
@@ -50,11 +63,17 @@ func (sd *shardDelegator) isApprox(level commonpb.ConsistencyLevel) bool {
 }
 
 // searchApprox runs an approximate search.  It snapshots what this host
-// has received once, and runs at tsafe if nothing received is pending
-// there; otherwise it waits for tsafe to pass the pending writes (the
-// strictest gate: exact at received).  It runs at most at received, so
-// the read traced is the one at its MVCC timestamp.
+// has received once.  Each attempt runs at tsafe, but at most at
+// received, so the read traced is the one at its MVCC timestamp, and the
+// writes received and not yet applied there are pending.  The search
+// hides the pending keys from the index and scores them exactly at their
+// applied vectors (searchHidden); it passes only if no pending write
+// changes any query's score, and otherwise waits for tsafe to pass the
+// changed key's writes and tries again.
 func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error) {
+	if err := approxSearchable(req.GetReq()); err != nil {
+		return nil, err
+	}
 	writes, received, err := acvdb.Snapshot(ctx, sd.vchannelName, sd.GetTSafe())
 	if err != nil {
 		return nil, err
@@ -62,27 +81,224 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 	held := false
 	for {
 		mvcc := min(sd.GetTSafe(), received)
-		if pending := pendingAfter(writes, mvcc); len(pending) > 0 {
+		pending := pendingAfter(writes, mvcc)
+		if tick := opaqueTick(pending); tick > 0 {
 			held = true
-			if err := sd.waitApplied(ctx, pending[len(pending)-1].Tick); err != nil {
+			if err := sd.waitApplied(ctx, tick); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		req.Req.MvccTimestamp = mvcc
-		sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, req.GetReq().GetPartitionIDs()...)
+		results, fail, err := sd.searchHidden(ctx, req, mvcc, pending)
 		if err != nil {
 			return nil, err
 		}
-		defer sd.distribution.Unpin(version)
-		results, err := sd.search(ctx, req, sealed, growing, sealedRowCount)
-		if err != nil {
+		if fail == 0 {
+			acvdb.CountSearch(held)
+			acvdb.LogRead(ctx, "search", mvcc, received)
+			return results, nil
+		}
+		held = true
+		if err := sd.waitApplied(ctx, fail); err != nil {
 			return nil, err
 		}
-		acvdb.CountSearch(held)
-		acvdb.LogRead(ctx, "search", mvcc, received)
-		return results, nil
 	}
+}
+
+// approxSearchable refuses what the hidden search doesn't handle: hybrid,
+// grouped and iterator searches, output fields, filters, and metrics it
+// can't score.
+func approxSearchable(req *internalpb.SearchRequest) error {
+	if req.GetIsAdvanced() || req.GetIsIterator() || req.GetGroupByFieldId() > 0 || len(req.GetOutputFieldsId()) > 0 {
+		return merr.WrapErrParameterInvalidMsg("approximate searches can't be hybrid, grouped, iterators or have output fields")
+	}
+	var plan planpb.PlanNode
+	if err := proto.Unmarshal(req.GetSerializedExprPlan(), &plan); err != nil {
+		return err
+	}
+	if plan.GetVectorAnns() == nil || plan.GetVectorAnns().GetPredicates() != nil {
+		return merr.WrapErrParameterInvalidMsg("approximate searches can't have a filter")
+	}
+	_, err := scorerFor(req.GetMetricType())
+	return err
+}
+
+// opaqueTick returns the newest tick of the pending writes the side
+// reader couldn't decode, or 0.
+func opaqueTick(pending []acvdb.Write) uint64 {
+	for i := len(pending) - 1; i >= 0; i-- {
+		if pending[i].Opaque {
+			return pending[i].Tick
+		}
+	}
+	return 0
+}
+
+// searchHidden runs req at mvcc with the pending keys hidden from the
+// index, merges in their applied versions' exact scores, and returns the
+// merged result and the gate's verdict (gateFailure).  The search and the
+// lookup of applied vectors run under one pin of the segments.
+func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write) ([]*internalpb.SearchResults, uint64, error) {
+	r := proto.Clone(req).(*querypb.SearchRequest)
+	r.Req.MvccTimestamp = mvcc
+	sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, r.GetReq().GetPartitionIDs()...)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer sd.distribution.Unpin(version)
+	keys := pendingKeys(pending)
+	if len(keys) == 0 {
+		results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
+		return results, 0, err
+	}
+
+	schema := sd.collection.Schema()
+	pk, err := typeutil.GetPrimaryFieldSchema(schema)
+	if err != nil {
+		return nil, 0, err
+	}
+	helper, err := typeutil.CreateSchemaHelper(schema)
+	if err != nil {
+		return nil, 0, err
+	}
+	if err := hideKeys(r.Req, helper, pk.GetName(), keys); err != nil {
+		return nil, 0, err
+	}
+	results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
+	if err != nil {
+		return nil, 0, err
+	}
+	applied, err := sd.appliedVectors(ctx, r.Req, helper, pk, keys, sealed, growing, sealedRowCount)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	score, err := scorerFor(r.Req.GetMetricType())
+	if err != nil {
+		return nil, 0, err
+	}
+	nq, k := r.Req.GetNq(), r.Req.GetTopk()
+	queries, err := queryVectors(r.Req.GetPlaceholderGroup(), nq)
+	if err != nil {
+		return nil, 0, err
+	}
+	extra := &internalpb.SearchResults{
+		Status:     merr.Success(),
+		MetricType: r.Req.GetMetricType(),
+		NumQueries: nq,
+		TopK:       k,
+		ResultData: appliedResult(queries, k, keys, applied, score),
+	}
+	merged, err := segments.ReduceSearchResults(ctx, append(results, extra),
+		reduce.NewReduceSearchResultInfo(nq, k).WithMetricType(r.Req.GetMetricType()))
+	if err != nil {
+		return nil, 0, err
+	}
+	decoded, err := segments.DecodeSearchResults(ctx, []*internalpb.SearchResults{merged})
+	if err != nil {
+		return nil, 0, err
+	}
+	data := &schemapb.SearchResultData{}
+	if len(decoded) > 0 {
+		data = decoded[0]
+	}
+	// Until the post-search gate: every pending key must keep its score.
+	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, 0, true)
+	return []*internalpb.SearchResults{merged}, fail, nil
+}
+
+// hideKeys adds "pk not in keys" to a search's plan, which has no filter
+// (approxSearchable), so the index skips the keys.
+func hideKeys(req *internalpb.SearchRequest, helper *typeutil.SchemaHelper, pkName string, keys []int64) error {
+	var plan planpb.PlanNode
+	if err := proto.Unmarshal(req.GetSerializedExprPlan(), &plan); err != nil {
+		return err
+	}
+	hidden, err := planparserv2.CreateRetrievePlan(helper, fmt.Sprintf("%s not in %s", pkName, keyList(keys)), nil)
+	if err != nil {
+		return err
+	}
+	plan.GetVectorAnns().Predicates = hidden.GetQuery().GetPredicates()
+	if req.SerializedExprPlan, err = proto.Marshal(&plan); err != nil {
+		return err
+	}
+	req.PkFilter = common.PkFilterNoPkFilter
+	return nil
+}
+
+// appliedVectors looks up the keys' vectors in the searched field at the
+// search's MVCC timestamp, in the pinned segments: the keys' applied
+// versions.  A key missing from the map doesn't exist there.
+func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb.SearchRequest, helper *typeutil.SchemaHelper,
+	pk *schemapb.FieldSchema, keys []int64, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64,
+) (map[int64][]float32, error) {
+	field := search.GetFieldId()
+	plan, err := planparserv2.CreateRetrievePlan(helper, fmt.Sprintf("%s in %s", pk.GetName(), keyList(keys)), nil)
+	if err != nil {
+		return nil, err
+	}
+	plan.OutputFieldIds = []int64{pk.GetFieldID(), field}
+	plan.GetQuery().Limit = typeutil.Unlimited
+	blob, err := proto.Marshal(plan)
+	if err != nil {
+		return nil, err
+	}
+	req := &querypb.QueryRequest{
+		Req: &internalpb.RetrieveRequest{
+			Base:               &commonpb.MsgBase{MsgType: commonpb.MsgType_Retrieve, MsgID: search.GetBase().GetMsgID(), SourceID: search.GetBase().GetSourceID()},
+			ReqID:              search.GetReqID(),
+			DbID:               search.GetDbID(),
+			CollectionID:       search.GetCollectionID(),
+			PartitionIDs:       search.GetPartitionIDs(),
+			SerializedExprPlan: blob,
+			OutputFieldsId:     []int64{pk.GetFieldID(), field},
+			MvccTimestamp:      search.GetMvccTimestamp(),
+			GuaranteeTimestamp: search.GetMvccTimestamp(),
+			TimeoutTimestamp:   search.GetTimeoutTimestamp(),
+			Limit:              typeutil.Unlimited,
+			ConsistencyLevel:   search.GetConsistencyLevel(),
+			PkFilter:           common.PkFilterNoPkFilter,
+		},
+		DmlChannels: []string{sd.vchannelName},
+		Scope:       querypb.DataScope_All,
+	}
+	tasks, err := organizeSubTask(ctx, req, sealed, growing, sd, true, sd.modifyQueryRequest)
+	if err != nil {
+		return nil, err
+	}
+	log := sd.getLogger(ctx)
+	results, err := executeSubTasks(ctx, tasks, NewRowCountBasedEvaluator(sealedRowCount), func(ctx context.Context, req *querypb.QueryRequest, worker cluster.Worker) (*internalpb.RetrieveResults, error) {
+		return worker.QuerySegments(ctx, req)
+	}, "Query", log)
+	if err != nil {
+		return nil, err
+	}
+	vectors := make(map[int64][]float32)
+	for _, result := range results {
+		ids := result.GetIds().GetIntId().GetData()
+		for _, f := range result.GetFieldsData() {
+			if f.GetFieldId() != field {
+				continue
+			}
+			dim := int(f.GetVectors().GetDim())
+			data := f.GetVectors().GetFloatVector().GetData()
+			if dim <= 0 || len(data) != len(ids)*dim {
+				return nil, errors.Newf("applied vectors: %d floats for %d ids at dim %d", len(data), len(ids), dim)
+			}
+			for i, id := range ids {
+				vectors[id] = data[i*dim : (i+1)*dim]
+			}
+		}
+	}
+	return vectors, nil
+}
+
+func keyList(keys []int64) string {
+	parts := make([]string, len(keys))
+	for i, k := range keys {
+		parts[i] = strconv.FormatInt(k, 10)
+	}
+	return "[" + strings.Join(parts, ",") + "]"
 }
 
 // approxGet makes a get exact at what this host has received when it
