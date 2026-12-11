@@ -554,6 +554,7 @@ func (sd *shardDelegator) LoadSegments(ctx context.Context, req *querypb.LoadSeg
 	if req.GetLoadScope() == querypb.LoadScope_Index || req.GetLoadScope() == querypb.LoadScope_Reopen {
 		return nil
 	}
+	sd.recordNewestRows(req.GetInfos()) // ACVDB's fork: acvdb_approx.go.
 
 	return sd.withPostLoadLimit(ctx, func() error {
 		infos := lo.Filter(req.GetInfos(), func(info *querypb.SegmentLoadInfo, _ int) bool {
@@ -1076,6 +1077,7 @@ func (sd *shardDelegator) ReleaseSegments(ctx context.Context, req *querypb.Rele
 	signal := sd.distribution.RemoveDistributions(sealed, growing)
 	// wait cleared signal
 	<-signal
+	sd.forgetNewestRows(sealed) // ACVDB's fork: acvdb_approx.go.
 
 	if len(growing) > 0 {
 		sd.growingSegmentLock.Lock()

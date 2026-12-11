@@ -195,7 +195,8 @@ type shardDelegator struct {
 
 	leaderViewUpdatedCallback func(channel string)
 
-	approx bool // ACVDB's fork: acvdb_approx.go.
+	approx     bool                                   // ACVDB's fork: acvdb_approx.go.
+	newestRows *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
 }
 
 // getLogger returns the zap logger with pre-defined shard attributes.

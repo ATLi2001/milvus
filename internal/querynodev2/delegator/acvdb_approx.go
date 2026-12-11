@@ -46,6 +46,7 @@ func (sd *shardDelegator) startApprox() {
 		log.Warn("acvdb: no approximate searches", zap.Error(err))
 		return
 	}
+	sd.newestRows = typeutil.NewConcurrentMap[int64, uint64]()
 	sd.approx = true
 }
 
@@ -138,8 +139,10 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 
 // searchHidden runs req at mvcc with the pending keys hidden from the
 // index, merges in their applied versions' exact scores, and returns the
-// merged result and the gate's verdict (gateFailure).  The search and the
-// lookup of applied vectors run under one pin of the segments.
+// merged result and the tick to wait for before trying again, or 0: the
+// gate's verdict (gateFailure), or first, the newest pinned sealed row
+// past mvcc (sealedWait).  The search and the lookup of applied vectors
+// run under one pin of the segments.
 func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64) ([]*internalpb.SearchResults, uint64, error) {
 	r := proto.Clone(req).(*querypb.SearchRequest)
 	r.Req.MvccTimestamp = mvcc
@@ -152,6 +155,9 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if len(keys) == 0 {
 		results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
 		return results, 0, err
+	}
+	if wait := sealedWait(sealed, sd.newestRows.Get, mvcc, pending[len(pending)-1].Tick); wait > 0 {
+		return nil, wait, nil
 	}
 
 	schema := sd.collection.Schema()
@@ -311,6 +317,59 @@ func (sd *shardDelegator) waitApplied(ctx context.Context, tick uint64) error {
 	sd.updateLatestRequiredMVCCTimestamp(tick)
 	_, err := sd.waitTSafe(ctx, tick)
 	return err
+}
+
+// recordNewestRows records each loaded sealed segment's newest row
+// timestamp, the latest end of its insert binlogs' time ranges.
+func (sd *shardDelegator) recordNewestRows(infos []*querypb.SegmentLoadInfo) {
+	if !sd.approx {
+		return
+	}
+	for _, info := range infos {
+		newest := uint64(0)
+		for _, field := range info.GetBinlogPaths() {
+			for _, binlog := range field.GetBinlogs() {
+				newest = max(newest, binlog.GetTimestampTo())
+			}
+		}
+		if newest > 0 {
+			sd.newestRows.Insert(info.GetSegmentID(), newest)
+		}
+	}
+}
+
+// forgetNewestRows forgets the released sealed segments no longer in the
+// distribution.
+func (sd *shardDelegator) forgetNewestRows(released []SegmentEntry) {
+	if !sd.approx {
+		return
+	}
+	for _, entry := range released {
+		if !sd.distribution.SealedSegmentExists(entry.SegmentID) {
+			sd.newestRows.Remove(entry.SegmentID)
+		}
+	}
+}
+
+// sealedWait returns the tick tsafe must reach before the pinned sealed
+// segments hold no row past mvcc up to latest, the newest pending write,
+// or 0 if they don't now.  A segment with no recorded newest row counts
+// as holding one at latest.
+func sealedWait(sealed []SnapshotItem, newestRow func(segmentID int64) (uint64, bool), mvcc, latest uint64) uint64 {
+	wait := uint64(0)
+	for _, item := range sealed {
+		for _, segment := range item.Segments {
+			newest, ok := newestRow(segment.SegmentID)
+			if !ok {
+				newest = latest
+			}
+			wait = max(wait, min(newest, latest))
+		}
+	}
+	if wait <= mvcc {
+		return 0
+	}
+	return wait
 }
 
 // pendingAfter returns the writes, in tick order, past mvcc.
