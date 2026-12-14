@@ -2,10 +2,7 @@ package delegator
 
 import (
 	"context"
-	"fmt"
 	"sort"
-	"strconv"
-	"strings"
 
 	"github.com/cockroachdb/errors"
 	"go.uber.org/zap"
@@ -138,7 +135,8 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 }
 
 // searchHidden runs req at mvcc with the pending keys hidden from the
-// index, merges in their applied versions' exact scores, and returns the
+// index, merges in their applied versions' exact scores (from the side
+// reader, or looked up in the segments if it can't tell), and returns the
 // merged result and the tick to wait for before trying again, or 0: the
 // gate's verdict (gateFailure), or first, the newest pinned sealed row
 // past mvcc (sealedWait).  The search and the lookup of applied vectors
@@ -160,26 +158,31 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 		return nil, wait, nil
 	}
 
-	schema := sd.collection.Schema()
-	pk, err := typeutil.GetPrimaryFieldSchema(schema)
+	pk, err := typeutil.GetPrimaryFieldSchema(sd.collection.Schema())
 	if err != nil {
 		return nil, 0, err
 	}
-	helper, err := typeutil.CreateSchemaHelper(schema)
-	if err != nil {
-		return nil, 0, err
-	}
-	if err := hideKeys(r.Req, helper, pk.GetName(), keys); err != nil {
+	if err := hideKeys(r.Req, pk, keys); err != nil {
 		return nil, 0, err
 	}
 	results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
 	if err != nil {
 		return nil, 0, err
 	}
-	applied, err := sd.appliedVectors(ctx, r.Req, helper, pk, keys, sealed, growing, sealedRowCount)
+	applied, unknown, err := acvdb.Applied(sd.vchannelName, r.Req.GetFieldId(), keys, mvcc)
 	if err != nil {
 		return nil, 0, err
 	}
+	if len(unknown) > 0 {
+		looked, err := sd.appliedVectors(ctx, r.Req, pk, unknown, sealed, growing, sealedRowCount)
+		if err != nil {
+			return nil, 0, err
+		}
+		for key, vector := range looked {
+			applied[key] = vector
+		}
+	}
+	acvdb.CountLookups(len(keys), len(unknown))
 
 	score, err := scorerFor(r.Req.GetMetricType())
 	if err != nil {
@@ -201,19 +204,20 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 
 // hideKeys adds "pk not in keys" to a search's plan, which has no filter
 // (approxSearchable), so the index skips the keys.
-func hideKeys(req *internalpb.SearchRequest, helper *typeutil.SchemaHelper, pkName string, keys []int64) error {
+func hideKeys(req *internalpb.SearchRequest, pk *schemapb.FieldSchema, keys []int64) error {
 	var plan planpb.PlanNode
 	if err := proto.Unmarshal(req.GetSerializedExprPlan(), &plan); err != nil {
 		return err
 	}
-	hidden, err := planparserv2.CreateRetrievePlan(helper, fmt.Sprintf("%s not in %s", pkName, keyList(keys)), nil)
+	plan.GetVectorAnns().Predicates = &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{
+		Op:    planpb.UnaryExpr_Not,
+		Child: keysIn(pk, keys),
+	}}}
+	blob, err := proto.Marshal(&plan)
 	if err != nil {
 		return err
 	}
-	plan.GetVectorAnns().Predicates = hidden.GetQuery().GetPredicates()
-	if req.SerializedExprPlan, err = proto.Marshal(&plan); err != nil {
-		return err
-	}
+	req.SerializedExprPlan = blob
 	req.PkFilter = common.PkFilterNoPkFilter
 	return nil
 }
@@ -221,13 +225,13 @@ func hideKeys(req *internalpb.SearchRequest, helper *typeutil.SchemaHelper, pkNa
 // appliedVectors looks up the keys' vectors in the searched field at the
 // search's MVCC timestamp, in the pinned segments: the keys' applied
 // versions.  A key missing from the map doesn't exist there.
-func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb.SearchRequest, helper *typeutil.SchemaHelper,
+func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb.SearchRequest,
 	pk *schemapb.FieldSchema, keys []int64, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64,
 ) (map[int64][]float32, error) {
 	field := search.GetFieldId()
-	plan, err := planparserv2.CreateRetrievePlan(helper, fmt.Sprintf("%s in %s", pk.GetName(), keyList(keys)), nil)
-	if err != nil {
-		return nil, err
+	plan := &planpb.PlanNode{
+		Node:        &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: keysIn(pk, keys)}},
+		PlanOptions: &planpb.PlanOption{ExprUseJsonStats: planparserv2.ParseExprParams(nil).UseJSONStats},
 	}
 	// The workers' reducer needs the timestamp field, as the proxy's
 	// queries ask for it.
@@ -288,12 +292,27 @@ func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb
 	return vectors, nil
 }
 
-func keyList(keys []int64) string {
-	parts := make([]string, len(keys))
-	for i, k := range keys {
-		parts[i] = strconv.FormatInt(k, 10)
+// keysIn is the plan of "pk in keys", keys sorted, built directly: parsing
+// thousands of keys is slow, and the parser's shared cache makes parses
+// contend.
+func keysIn(pk *schemapb.FieldSchema, keys []int64) *planpb.Expr {
+	values := make([]*planpb.GenericValue, len(keys))
+	for i, key := range keys {
+		values[i] = &planpb.GenericValue{Val: &planpb.GenericValue_Int64Val{Int64Val: key}}
 	}
-	return "[" + strings.Join(parts, ",") + "]"
+	return &planpb.Expr{Expr: &planpb.Expr_TermExpr{TermExpr: &planpb.TermExpr{
+		ColumnInfo: &planpb.ColumnInfo{
+			FieldId:         pk.GetFieldID(),
+			DataType:        pk.GetDataType(),
+			IsPrimaryKey:    pk.GetIsPrimaryKey(),
+			IsAutoID:        pk.GetAutoID(),
+			IsPartitionKey:  pk.GetIsPartitionKey(),
+			IsClusteringKey: pk.GetIsClusteringKey(),
+			ElementType:     pk.GetElementType(),
+			Nullable:        pk.GetNullable(),
+		},
+		Values: values,
+	}}}
 }
 
 // approxGet sets a lower bound on the read timestamp so the get includes

@@ -155,6 +155,29 @@ func Snapshot(ctx context.Context, vchannel string, tsafe uint64) ([]Write, uint
 	return w.log.since(tsafe), max(r.received, tsafe), nil
 }
 
+// Applied returns the keys' vectors in field at tick mvcc, which must be
+// at most the received tick of a snapshot of vchannel: found holds the
+// keys that exist then, and unknown those the reader can't tell, which the
+// caller must look up in the segments.  The caller mustn't change found's
+// vectors.
+func Applied(vchannel string, field int64, keys []int64, mvcc uint64) (found map[int64][]float32, unknown []int64, err error) {
+	readersMu.Lock()
+	r, ok := readers[funcutil.ToPhysicalChannel(vchannel)]
+	readersMu.Unlock()
+	if !ok {
+		return nil, nil, errors.Newf("acvdb: %s isn't watched", vchannel)
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w, ok := r.vchans[vchannel]
+	if !ok || r.received < mvcc {
+		// A new watch restarted the reader, which hasn't read back to mvcc.
+		return map[int64][]float32{}, keys, nil
+	}
+	found, unknown = w.log.versionsAt(field, keys, mvcc)
+	return found, unknown, nil
+}
+
 func newSideReader(broker, topic string) (*sideReader, error) {
 	client, err := kgo.NewClient(kgo.SeedBrokers(broker))
 	if err != nil {
@@ -375,13 +398,23 @@ func DriftBudget() (epsilon float64, ok bool) {
 }
 
 // Approximate searches served, and of those, ones held by the gate at
-// least once; the side readers log them every countsEvery.
-var searches, held atomic.Uint64
+// least once; and over their attempts, pending keys scored, and of those,
+// ones looked up in the segments.  The side readers log them every
+// countsEvery.
+var searches, held, pendingKeys, lookedUp atomic.Uint64
 
 func logCounts() {
 	if n := searches.Load(); n > 0 {
-		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()))
+		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()),
+			zap.Uint64("pendingKeys", pendingKeys.Load()), zap.Uint64("lookedUp", lookedUp.Load()))
 	}
+}
+
+// CountLookups counts one attempt's pending keys and those of them looked
+// up in the segments.
+func CountLookups(keys, looked int) {
+	pendingKeys.Add(uint64(keys))
+	lookedUp.Add(uint64(looked))
 }
 
 // CountSearch counts an approximate search, held or answered at once.

@@ -152,16 +152,17 @@ func TestHideKeys(t *testing.T) {
 	require.ErrorContains(t, approxSearchable(req), "growing segments")
 	req.IgnoreGrowing = false
 
-	require.NoError(t, hideKeys(req, helper, pk.GetName(), []int64{3, 5}))
+	// The plans built directly are the parser's, which sorts the keys.
+	parsed, err := planparserv2.CreateRetrievePlan(helper, pk.GetName()+" in [3,-5]", nil)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(parsed.GetQuery().GetPredicates(), keysIn(pk, []int64{-5, 3})))
+	require.NoError(t, hideKeys(req, pk, []int64{-5, 3}))
 	require.Equal(t, common.PkFilterNoPkFilter, req.GetPkFilter())
 	var hidden planpb.PlanNode
 	require.NoError(t, proto.Unmarshal(req.GetSerializedExprPlan(), &hidden))
-	not := hidden.GetVectorAnns().GetPredicates().GetUnaryExpr()
-	require.Equal(t, planpb.UnaryExpr_Not, not.GetOp())
-	term := not.GetChild().GetTermExpr()
-	require.Equal(t, pk.GetFieldID(), term.GetColumnInfo().GetFieldId())
-	require.Len(t, term.GetValues(), 2)
-	require.Equal(t, int64(3), term.GetValues()[0].GetInt64Val())
+	parsed, err = planparserv2.CreateRetrievePlan(helper, pk.GetName()+" not in [3,-5]", nil)
+	require.NoError(t, err)
+	require.True(t, proto.Equal(parsed.GetQuery().GetPredicates(), hidden.GetVectorAnns().GetPredicates()))
 
 	// Approximate searches refuse a filter (the hidden plan has one now),
 	// hybrid searches and metrics the gate can't score.

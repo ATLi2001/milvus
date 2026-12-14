@@ -127,3 +127,36 @@ func TestPendingLog(t *testing.T) {
 	l.prune(40)
 	require.Empty(t, l.since(0))
 }
+
+func TestVersionsAt(t *testing.T) {
+	l := newPendingLog(testPK)
+	l.add(testInsert(t, 10, nil, 1, 2, 3))
+	l.add(testDelete(t, 20, nil, 2))
+	l.add(testInsert(t, 30, nil, 1))
+	l.prune(20)
+	vec := func(pk int64) []float32 { return []float32{float32(pk), float32(pk)} }
+
+	// 1 from the log, 2 deleted, 3 pruned, 4 never read.
+	found, unknown := l.versionsAt(testVec, []int64{1, 2, 3, 4}, 30)
+	require.Equal(t, map[int64][]float32{1: vec(1), 3: vec(3)}, found)
+	require.Equal(t, []int64{4}, unknown)
+	// At 25, 1 is its pruned version.
+	found, unknown = l.versionsAt(testVec, []int64{1}, 25)
+	require.Equal(t, map[int64][]float32{1: vec(1)}, found)
+	require.Empty(t, unknown)
+	// At 15, 2's pruned version is newer: unknown.
+	found, unknown = l.versionsAt(testVec, []int64{2, 3}, 15)
+	require.Equal(t, map[int64][]float32{3: vec(3)}, found)
+	require.Equal(t, []int64{2}, unknown)
+	// Another field isn't known.
+	_, unknown = l.versionsAt(testVec+1, []int64{3}, 30)
+	require.Equal(t, []int64{3}, unknown)
+	// An opaque write may have changed any older version.
+	l.push(Write{Tick: 25, Opaque: true})
+	found, unknown = l.versionsAt(testVec, []int64{1, 3}, 30)
+	require.Equal(t, map[int64][]float32{1: vec(1)}, found)
+	require.Equal(t, []int64{3}, unknown)
+	l.prune(30)
+	_, unknown = l.versionsAt(testVec, []int64{1, 3}, 30)
+	require.Equal(t, []int64{3}, unknown)
+}
