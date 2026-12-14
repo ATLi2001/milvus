@@ -1,7 +1,6 @@
 package acvdb
 
 import (
-	"slices"
 	"sort"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
@@ -33,31 +32,16 @@ type Write struct {
 	Opaque   bool
 }
 
-// pendingLog is one vchannel's received writes past tsafe, in tick order,
-// and each key's newest pruned (applied) version.
+// pendingLog is one vchannel's received writes past tsafe, in tick order.
 type pendingLog struct {
 	pkField int64
 	writes  []Write
-	applied map[int64]appliedVersion
-	// The newest pruned opaque write's tick: it may have changed any key,
-	// so applied versions older than it are unknown.
-	appliedOpaque uint64
 	// Open transactions' bodies by transaction id, until their commit.
 	open map[message.TxnID][]message.ImmutableMessage
 }
 
-// appliedVersion is a key's version as of tick: nil vectors if deleted.
-type appliedVersion struct {
-	tick    uint64
-	vectors map[int64][]float32
-}
-
 func newPendingLog(pkField int64) *pendingLog {
-	return &pendingLog{
-		pkField: pkField,
-		applied: make(map[int64]appliedVersion),
-		open:    make(map[message.TxnID][]message.ImmutableMessage),
-	}
+	return &pendingLog{pkField: pkField, open: make(map[message.TxnID][]message.ImmutableMessage)}
 }
 
 // add takes in one received message of the vchannel.  A transaction's
@@ -95,69 +79,10 @@ func (l *pendingLog) push(w Write) {
 	l.writes[i] = w
 }
 
-// prune drops the writes at or below tsafe, applied, keeping each key's
-// newest version.  The vectors are copied so they don't hold the decoded
-// message's whole batch.
+// prune drops the writes at or below tsafe: applied.
 func (l *pendingLog) prune(tsafe uint64) {
 	i := sort.Search(len(l.writes), func(i int) bool { return l.writes[i].Tick > tsafe })
-	for _, w := range l.writes[:i] {
-		if w.Opaque {
-			l.appliedOpaque = w.Tick
-		}
-		for _, v := range w.Versions {
-			var vectors map[int64][]float32
-			if v.Vectors != nil {
-				vectors = make(map[int64][]float32, len(v.Vectors))
-				for field, x := range v.Vectors {
-					vectors[field] = slices.Clone(x)
-				}
-			}
-			l.applied[v.PK] = appliedVersion{tick: w.Tick, vectors: vectors}
-		}
-	}
 	l.writes = append(l.writes[:0], l.writes[i:]...)
-}
-
-// versionsAt returns the keys' vectors in field as of tick mvcc, from the
-// writes read through mvcc: found holds each key that exists then, and
-// unknown the keys whose version then wasn't read, was overwritten by a
-// newer pruned one, or may have been changed by an opaque write.
-func (l *pendingLog) versionsAt(field int64, keys []int64, mvcc uint64) (found map[int64][]float32, unknown []int64) {
-	latest := make(map[int64]appliedVersion, len(keys))
-	for _, pk := range keys {
-		latest[pk] = appliedVersion{}
-		if v, ok := l.applied[pk]; ok && v.tick <= mvcc {
-			latest[pk] = v
-		}
-	}
-	opaque := l.appliedOpaque
-	for _, w := range l.writes {
-		if w.Tick > mvcc {
-			break
-		}
-		if w.Opaque {
-			opaque = w.Tick
-		}
-		for _, v := range w.Versions {
-			if _, ok := latest[v.PK]; ok {
-				latest[v.PK] = appliedVersion{tick: w.Tick, vectors: v.Vectors}
-			}
-		}
-	}
-	found = make(map[int64][]float32, len(keys))
-	for _, pk := range keys {
-		switch v := latest[pk]; {
-		case v.tick == 0 || v.tick <= opaque:
-			unknown = append(unknown, pk)
-		case v.vectors == nil:
-			// Deleted.
-		case v.vectors[field] == nil:
-			unknown = append(unknown, pk)
-		default:
-			found[pk] = v.vectors[field]
-		}
-	}
-	return found, unknown
 }
 
 // since returns the writes past tsafe.  The caller mustn't change them.

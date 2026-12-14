@@ -135,8 +135,7 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 }
 
 // searchHidden runs req at mvcc with the pending keys hidden from the
-// index, merges in their applied versions' exact scores (from the side
-// reader, or looked up in the segments if it can't tell), and returns the
+// index, merges in their applied versions' exact scores, and returns the
 // merged result and the tick to wait for before trying again, or 0: the
 // gate's verdict (gateFailure), or first, the newest pinned sealed row
 // past mvcc (sealedWait).  The search and the lookup of applied vectors
@@ -169,20 +168,10 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	applied, unknown, err := acvdb.Applied(sd.vchannelName, r.Req.GetFieldId(), keys, mvcc)
+	applied, err := sd.appliedVectors(ctx, r.Req, pk, keys, sealed, growing, sealedRowCount)
 	if err != nil {
 		return nil, 0, err
 	}
-	if len(unknown) > 0 {
-		looked, err := sd.appliedVectors(ctx, r.Req, pk, unknown, sealed, growing, sealedRowCount)
-		if err != nil {
-			return nil, 0, err
-		}
-		for key, vector := range looked {
-			applied[key] = vector
-		}
-	}
-	acvdb.CountLookups(len(keys), len(unknown))
 
 	score, err := scorerFor(r.Req.GetMetricType())
 	if err != nil {
