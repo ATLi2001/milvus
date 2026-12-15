@@ -6,12 +6,14 @@ import (
 
 	"github.com/cockroachdb/errors"
 	"go.uber.org/zap"
+	"golang.org/x/sync/errgroup"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
 	"github.com/milvus-io/milvus/internal/querynodev2/cluster"
+	"github.com/milvus-io/milvus/internal/querynodev2/segments"
 	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
@@ -138,7 +140,7 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 // index, merges in their applied versions' exact scores, and returns the
 // merged result and the tick to wait for before trying again, or 0: the
 // gate's verdict (gateFailure), or first, the newest pinned sealed row
-// past mvcc (sealedWait).  The search and the lookup of applied vectors
+// past mvcc (sealedWait).  The search and the lookup of applied scores
 // run under one pin of the segments.
 func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64) ([]*internalpb.SearchResults, uint64, error) {
 	r := proto.Clone(req).(*querypb.SearchRequest)
@@ -161,18 +163,6 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	if err := hideKeys(r.Req, pk, keys); err != nil {
-		return nil, 0, err
-	}
-	results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
-	if err != nil {
-		return nil, 0, err
-	}
-	applied, err := sd.appliedVectors(ctx, r.Req, pk, keys, sealed, growing, sealedRowCount)
-	if err != nil {
-		return nil, 0, err
-	}
-
 	score, err := scorerFor(r.Req.GetMetricType())
 	if err != nil {
 		return nil, 0, err
@@ -182,13 +172,125 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	extra := appliedResults(r.Req.GetMetricType(), appliedResult(queries, k, keys, applied, score))
+	// The keys' applied scores, applied[query][pk].  Growing segments
+	// are searched for them, not retrieved: copying vectors out of a
+	// growing segment waits for every search scanning it.  The search is
+	// exact on growing segments (no interim index), so with topk the
+	// number of keys it returns every key with a row visible at mvcc, as
+	// the Retrieve would, with its exact score.  Its scores are Milvus's
+	// internal ones (segcore negates L2), which are the gate's.
+	g, err := keyScores(req, mvcc, pk, keys)
+	if err != nil {
+		return nil, 0, err
+	}
+	lookup := proto.Clone(r.Req).(*internalpb.SearchRequest)
+	if err := hideKeys(r.Req, pk, keys); err != nil {
+		return nil, 0, err
+	}
+
+	// The hidden search and the two lookups are independent, so they run
+	// at once.  They only read the pinned segment lists: neither search
+	// has a PK filter to prune sealed segments by.
+	var results, scored []*internalpb.SearchResults
+	var vectors map[int64][]float32
+	group, gctx := errgroup.WithContext(ctx)
+	group.Go(func() (err error) {
+		results, err = sd.search(gctx, r, sealed, growing, sealedRowCount)
+		return err
+	})
+	group.Go(func() (err error) {
+		scored, err = sd.search(gctx, g, nil, growing, sealedRowCount)
+		return err
+	})
+	// Sealed segments' Retrieve doesn't take the growing segments' lock.
+	group.Go(func() (err error) {
+		vectors, err = sd.appliedVectors(gctx, lookup, pk, keys, sealed, nil, sealedRowCount)
+		return err
+	})
+	if err := group.Wait(); err != nil {
+		return nil, 0, err
+	}
+	decoded, err := segments.DecodeSearchResults(ctx, scored)
+	if err != nil {
+		return nil, 0, err
+	}
+	applied := make([]map[int64]float32, nq)
+	for qi := range applied {
+		applied[qi] = make(map[int64]float32)
+	}
+	inGrowing := make(map[int64]bool)
+	for _, data := range decoded {
+		ids, scores, offset := data.GetIds().GetIntId().GetData(), data.GetScores(), int64(0)
+		for qi, n := range data.GetTopks() {
+			for i := offset; i < offset+n; i++ {
+				applied[qi][ids[i]] = scores[i]
+				inGrowing[ids[i]] = true
+			}
+			offset += n
+		}
+	}
+	// A key in a growing and a sealed segment at mvcc is unexpected (an
+	// upsert's delete masks the older row): the full Retrieve keeps its
+	// newest row.
+	var twice []int64
+	for _, key := range keys {
+		if _, ok := vectors[key]; ok && inGrowing[key] {
+			twice = append(twice, key)
+		}
+	}
+	if len(twice) > 0 {
+		newest, err := sd.appliedVectors(ctx, r.Req, pk, twice, sealed, growing, sealedRowCount)
+		if err != nil {
+			return nil, 0, err
+		}
+		for _, key := range twice {
+			for qi := range applied {
+				delete(applied[qi], key)
+			}
+			delete(vectors, key)
+			if x, ok := newest[key]; ok {
+				vectors[key] = x
+			}
+		}
+	}
+	for qi, q := range queries {
+		for key, x := range vectors {
+			if len(x) == len(q) {
+				applied[qi][key] = score(q, x)
+			}
+		}
+	}
+
+	extra := appliedResults(r.Req.GetMetricType(), appliedResult(k, keys, applied))
 	merged, data, err := mergeResults(ctx, append(results, extra), r.Req.GetMetricType(), nq, k)
 	if err != nil {
 		return nil, 0, err
 	}
 	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon)
 	return []*internalpb.SearchResults{merged}, fail, nil
+}
+
+// keyScores builds the search, from req, of the keys' scores at mvcc: the
+// same queries, filtered to "pk in keys", with topk the number of keys and
+// scores unrounded.
+func keyScores(req *querypb.SearchRequest, mvcc uint64, pk *schemapb.FieldSchema, keys []int64) (*querypb.SearchRequest, error) {
+	g := proto.Clone(req).(*querypb.SearchRequest)
+	g.Req.MvccTimestamp = mvcc
+	var plan planpb.PlanNode
+	if err := proto.Unmarshal(g.Req.GetSerializedExprPlan(), &plan); err != nil {
+		return nil, err
+	}
+	plan.GetVectorAnns().Predicates = keysIn(pk, keys)
+	plan.GetVectorAnns().GetQueryInfo().Topk = int64(len(keys))
+	plan.GetVectorAnns().GetQueryInfo().RoundDecimal = -1
+	blob, err := proto.Marshal(&plan)
+	if err != nil {
+		return nil, err
+	}
+	g.Req.SerializedExprPlan = blob
+	g.Req.Topk = int64(len(keys))
+	g.Req.PkFilter = common.PkFilterNoPkFilter
+	return g, nil
 }
 
 // hideKeys adds "pk not in keys" to a search's plan, which has no filter
@@ -261,20 +363,34 @@ func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb
 	if err != nil {
 		return nil, err
 	}
+	// Each worker's result holds a key once, its newest row there; across
+	// workers, keep the newest.
 	vectors := make(map[int64][]float32)
+	newest := make(map[int64]int64)
 	for _, result := range results {
 		ids := result.GetIds().GetIntId().GetData()
+		var ts []int64
+		var x []float32
+		dim := 0
 		for _, f := range result.GetFieldsData() {
-			if f.GetFieldId() != field {
-				continue
+			switch f.GetFieldId() {
+			case field:
+				dim = int(f.GetVectors().GetDim())
+				x = f.GetVectors().GetFloatVector().GetData()
+			case common.TimeStampField:
+				ts = f.GetScalars().GetLongData().GetData()
 			}
-			dim := int(f.GetVectors().GetDim())
-			data := f.GetVectors().GetFloatVector().GetData()
-			if dim <= 0 || len(data) != len(ids)*dim {
-				return nil, errors.Newf("applied vectors: %d floats for %d ids at dim %d", len(data), len(ids), dim)
-			}
-			for i, id := range ids {
-				vectors[id] = data[i*dim : (i+1)*dim]
+		}
+		if len(ids) == 0 {
+			continue
+		}
+		if dim <= 0 || len(x) != len(ids)*dim || len(ts) != len(ids) {
+			return nil, errors.Newf("applied vectors: %d floats and %d timestamps for %d ids at dim %d", len(x), len(ts), len(ids), dim)
+		}
+		for i, id := range ids {
+			if t, ok := newest[id]; !ok || ts[i] > t {
+				newest[id] = ts[i]
+				vectors[id] = x[i*dim : (i+1)*dim]
 			}
 		}
 	}

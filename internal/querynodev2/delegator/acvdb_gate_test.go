@@ -62,21 +62,21 @@ func TestQueryVectors(t *testing.T) {
 }
 
 func TestAppliedResult(t *testing.T) {
-	ip, _ := scorerFor(metric.IP)
-	queries := [][]float32{{1, 0}, {0, 1}}
-	applied := map[int64][]float32{1: {0.9, 0.1}, 2: {0.1, 0.9}, 3: {0.5, 0.5}}
 	// Key 4 doesn't exist at the search's timestamp.
-	data := appliedResult(queries, 2, []int64{1, 2, 3, 4}, applied, ip)
+	applied := []map[int64]float32{{1: 0.9, 2: 0.1, 3: 0.5}, {1: 0.1, 2: 0.9, 3: 0.5}}
+	data := appliedResult(2, []int64{1, 2, 3, 4}, applied)
+	require.Equal(t, int64(2), data.GetNumQueries())
 	require.Equal(t, []int64{2, 2}, data.GetTopks())
 	require.Equal(t, []int64{1, 3, 2, 3}, data.GetIds().GetIntId().GetData())
-	require.InDeltaSlice(t, []float32{0.9, 0.5, 0.9, 0.5}, data.GetScores(), 1e-6)
+	require.Equal(t, []float32{0.9, 0.5, 0.9, 0.5}, data.GetScores())
+	// Only the hidden keys count, and ties go to the lower key.
+	data = appliedResult(2, []int64{2, 3, 5}, []map[int64]float32{{1: 0.9, 2: 0.5, 3: 0.7, 5: 0.7}})
+	require.Equal(t, []int64{3, 5}, data.GetIds().GetIntId().GetData())
 }
 
 func TestMergeResults(t *testing.T) {
-	ip, _ := scorerFor(metric.IP)
-	queries := [][]float32{{1, 0}}
-	index := appliedResult(queries, 2, []int64{5, 6}, map[int64][]float32{5: {0.7, 0}, 6: {0.2, 0}}, ip)
-	hidden := appliedResult(queries, 2, []int64{1}, map[int64][]float32{1: {0.9, 0}}, ip)
+	index := appliedResult(2, []int64{5, 6}, []map[int64]float32{{5: 0.7, 6: 0.2}})
+	hidden := appliedResult(2, []int64{1}, []map[int64]float32{{1: 0.9}})
 	merged, data, err := mergeResults(context.Background(), []*internalpb.SearchResults{
 		appliedResults(metric.IP, index), appliedResults(metric.IP, hidden),
 	}, metric.IP, 1, 2)
@@ -101,7 +101,8 @@ func TestGateFailure(t *testing.T) {
 	q := [][]float32{{1, 0}}
 	// The top 2 scored 0.9 and 0.8, so τ = 0.8.
 	merged := result([]int64{10, 11}, []float32{0.9, 0.8})
-	applied := map[int64][]float32{1: {0.85, 0}, 2: {0.1, 0}}
+	// Key 1 scores 0.85 at its applied version, key 2 0.1; key 3 is absent.
+	applied := []map[int64]float32{{1: 0.85, 2: 0.1}}
 	check := func(pending []acvdb.Write, epsilon float64) uint64 {
 		return gateFailure(merged, q, 2, pendingKeys(pending), applied, pending, gateField, ip, epsilon)
 	}
@@ -134,6 +135,19 @@ func TestGateFailure(t *testing.T) {
 	// An insert without the searched field can't be scored.
 	pending := []acvdb.Write{{Tick: 9, Versions: []acvdb.Version{{PK: 2, Vectors: map[int64][]float32{}}}}}
 	require.Equal(t, uint64(9), check(pending, 1))
+
+	// Each query has its own applied scores: key 1 is relevant to the
+	// second query only, where it moves by 0.05.
+	two := &schemapb.SearchResultData{
+		NumQueries: 2,
+		Topks:      []int64{2, 2},
+		Ids:        &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{10, 11, 10, 11}}}},
+		Scores:     []float32{0.9, 0.8, 0.9, 0.8},
+	}
+	queries := [][]float32{{0, 1}, {1, 0}}
+	pending = []acvdb.Write{upsert(5, 1, 0.9, 0)}
+	require.Equal(t, uint64(5), gateFailure(two, queries, 2, []int64{1}, []map[int64]float32{{1: 0}, {1: 0.85}}, pending, gateField, ip, 0.01))
+	require.Zero(t, gateFailure(two, queries, 2, []int64{1}, []map[int64]float32{{1: 0}, {1: 0.9}}, pending, gateField, ip, 0.01))
 }
 
 func TestHideKeys(t *testing.T) {

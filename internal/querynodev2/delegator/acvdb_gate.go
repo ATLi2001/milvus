@@ -103,25 +103,25 @@ func pendingKeys(pending []acvdb.Write) []int64 {
 	return keys
 }
 
-// appliedResult scores the hidden keys at their applied vectors (those
-// that exist at the search's MVCC timestamp), as one more search result
-// of each query's top k, to merge with the index's.
-func appliedResult(queries [][]float32, k int64, keys []int64, applied map[int64][]float32, score scorer) *schemapb.SearchResultData {
+// appliedResult ranks the hidden keys' applied scores, applied[query][pk]
+// (a key missing doesn't exist at the search's MVCC timestamp), as one
+// more search result of each query's top k, to merge with the index's.
+func appliedResult(k int64, keys []int64, applied []map[int64]float32) *schemapb.SearchResultData {
 	data := &schemapb.SearchResultData{
-		NumQueries: int64(len(queries)),
+		NumQueries: int64(len(applied)),
 		TopK:       k,
-		Topks:      make([]int64, len(queries)),
+		Topks:      make([]int64, len(applied)),
 	}
 	var ids []int64
 	type hit struct {
 		pk    int64
 		score float32
 	}
-	for qi, q := range queries {
+	for qi, scores := range applied {
 		var hits []hit
 		for _, pk := range keys {
-			if x, ok := applied[pk]; ok && len(x) == len(q) {
-				hits = append(hits, hit{pk, score(q, x)})
+			if s, ok := scores[pk]; ok {
+				hits = append(hits, hit{pk, s})
 			}
 		}
 		sort.Slice(hits, func(i, j int) bool {
@@ -147,12 +147,13 @@ func appliedResult(queries [][]float32, k int64, keys []int64, applied map[int64
 // returns 0 if it is within ε of the search at received, or else the
 // newest tick among the failing keys' writes, to wait for.  For each
 // query, τ is its k-th score (-Inf below k results).  A pending key is
-// relevant if its applied score or any pending version's is at least τ,
-// or the result returned it; the search fails if a relevant key has a
-// pending version whose score differs from the applied one by more than
-// ε (a version absent on one side only differs by +Inf).
+// relevant if its applied score (applied[query][pk], as appliedResult's)
+// or any pending version's is at least τ, or the result returned it; the
+// search fails if a relevant key has a pending version whose score
+// differs from the applied one by more than ε (a version absent on one
+// side only differs by +Inf).
 func gateFailure(merged *schemapb.SearchResultData, queries [][]float32, k int64, keys []int64,
-	applied map[int64][]float32, pending []acvdb.Write, field int64, score scorer, epsilon float64,
+	applied []map[int64]float32, pending []acvdb.Write, field int64, score scorer, epsilon float64,
 ) uint64 {
 	type version struct {
 		vector []float32 // nil: deleted
@@ -196,7 +197,10 @@ func gateFailure(merged *schemapb.SearchResultData, queries [][]float32, k int64
 		}
 		offset += n
 		for _, pk := range keys {
-			a := scoreOf(q, applied[pk])
+			a, ok := applied[qi][pk]
+			if !ok {
+				a = absent
+			}
 			relevant := returned[pk] || a >= tau
 			exceedsBudget := false
 			for _, v := range versions[pk] {
