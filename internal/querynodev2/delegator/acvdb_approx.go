@@ -48,6 +48,7 @@ func (sd *shardDelegator) startApprox() {
 	}
 	sd.newestRows = typeutil.NewConcurrentMap[int64, uint64]()
 	sd.loadStamps = typeutil.NewConcurrentMap[int64, uint64]()
+	sd.validator = newValidator()
 	sd.approx = true
 }
 
@@ -117,6 +118,7 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 		if fail == 0 {
 			acvdb.CountSearch(held, resnapshots)
 			acvdb.LogRead(ctx, "search", mvcc, received)
+			sd.validate(req, pin, received, results, epsilon, held || resnapshots > 0)
 			return results, nil
 		}
 		held = true
