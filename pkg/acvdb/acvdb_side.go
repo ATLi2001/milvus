@@ -399,19 +399,20 @@ func Validate() (fraction float64, limit int, ok bool) {
 // Approximate searches served, ones held by the gate at least once, and
 // the new snapshots they took after a sealed segment load; searches
 // validated, ones chosen but not validated (no free slot, or the check
-// failed), ones whose gap was over ε, and the largest gap.  The side
-// readers log them every countsEvery.
+// failed), ones not validated as their segments changed, ones whose gap
+// was over ε, and the largest gap.  The side readers log them every
+// countsEvery.
 var (
 	searches, held, resnapshots atomic.Uint64
-	validated, dropped, overEps atomic.Uint64
-	maxGap                      atomic.Float64
+	validated, dropped, changed, overEps atomic.Uint64
+	maxGap                               atomic.Float64
 )
 
 func logCounts() {
 	if n := searches.Load(); n > 0 {
 		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()),
 			zap.Uint64("resnapshots", resnapshots.Load()), zap.Uint64("validated", validated.Load()),
-			zap.Uint64("dropped", dropped.Load()), zap.Uint64("over_eps", overEps.Load()),
+			zap.Uint64("dropped", dropped.Load()), zap.Uint64("changed", changed.Load()), zap.Uint64("over_eps", overEps.Load()),
 			zap.Float64("max_gap", maxGap.Load()))
 	}
 }
@@ -443,4 +444,9 @@ func CountValidation(gap float64, over bool) {
 // CountDropped counts a search chosen for validation but not validated.
 func CountDropped() {
 	dropped.Inc()
+}
+
+// CountChanged counts a search not validated as its segments changed.
+func CountChanged() {
+	changed.Inc()
 }

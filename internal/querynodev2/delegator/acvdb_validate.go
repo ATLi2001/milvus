@@ -80,10 +80,12 @@ func (sd *shardDelegator) validate(req *querypb.SearchRequest, pin segmentPin, r
 		ctx, cancel := context.WithTimeout(context.Background(), validateTimeout)
 		defer cancel()
 		gap, over, err := sd.referenceGap(ctx, req, pin, received, results, epsilon)
+		if errors.Is(err, errLayoutChanged) {
+			acvdb.CountChanged()
+			return
+		}
 		if err != nil {
-			if !errors.Is(err, errLayoutChanged) {
-				sd.getLogger(ctx).Warn("acvdb: validating an approximate search", zap.Error(err))
-			}
+			sd.getLogger(ctx).Warn("acvdb: validating an approximate search", zap.Error(err))
 			acvdb.CountDropped()
 			return
 		}
