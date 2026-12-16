@@ -2,6 +2,7 @@ package delegator
 
 import (
 	"context"
+	"slices"
 	"sort"
 
 	"github.com/cockroachdb/errors"
@@ -136,13 +137,11 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 	return 0
 }
 
-// searchHidden runs req at mvcc with the pending keys hidden from the
-// index, merges in their applied versions' exact scores, and returns the
-// merged result and the tick to wait for before trying again, or 0: the
-// gate's verdict (gateFailure), or first, the newest pinned sealed row
-// past mvcc (sealedWait).  The search and the lookup of applied scores
-// run under one pin of the segments.
+// searchHidden runs the search at mvcc and scores pending keys using their
+// rows visible at mvcc in growing and sealed segments. It returns a wait
+// tick if the sealed segments or the gate require a retry, or zero on success.
 func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64) ([]*internalpb.SearchResults, uint64, error) {
+	// 1. Build the search result from rows visible at mvcc.
 	r := proto.Clone(req).(*querypb.SearchRequest)
 	r.Req.MvccTimestamp = mvcc
 	sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, r.GetReq().GetPartitionIDs()...)
@@ -152,6 +151,7 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	defer sd.distribution.Unpin(version)
 	keys := pendingKeys(pending)
 	if len(keys) == 0 {
+		// Search both segment types directly when there are no pending keys.
 		results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
 		return results, 0, err
 	}
@@ -172,39 +172,33 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	// The keys' applied scores, applied[query][pk].  Growing segments
-	// are searched for them, not retrieved: copying vectors out of a
-	// growing segment waits for every search scanning it.  The search is
-	// exact on growing segments (no interim index), so with topk the
-	// number of keys it returns every key with a row visible at mvcc, as
-	// the Retrieve would, with its exact score.  Its scores are Milvus's
-	// internal ones (segcore negates L2), which are the gate's.
-	g, err := keyScores(req, mvcc, pk, keys)
+	keyFilter := keysIn(pk, keys)
+	g, err := splitPendingSearch(r, keyFilter, int64(len(keys)))
 	if err != nil {
 		return nil, 0, err
 	}
-	lookup := proto.Clone(r.Req).(*internalpb.SearchRequest)
-	if err := hideKeys(r.Req, pk, keys); err != nil {
-		return nil, 0, err
-	}
 
-	// The hidden search and the two lookups are independent, so they run
-	// at once.  They only read the pinned segment lists: neither search
-	// has a PK filter to prune sealed segments by.
+	// Run all three reads at the same timestamp under one segment pin.
 	var results, scored []*internalpb.SearchResults
-	var vectors map[int64][]float32
+	var sealedVectors map[int64][]float32
 	group, gctx := errgroup.WithContext(ctx)
+	// Search growing and sealed segments with pending keys excluded.
+	// Copy the sealed list so pruning leaves the Retrieve's list intact.
 	group.Go(func() (err error) {
-		results, err = sd.search(gctx, r, sealed, growing, sealedRowCount)
+		results, err = sd.search(gctx, r, slices.Clone(sealed), growing, sealedRowCount)
 		return err
 	})
+	// Search only growing segments for the pending keys. With no interim
+	// index, top-k equal to the key count gives every visible key's exact
+	// score in Milvus's internal convention (negative L2).
 	group.Go(func() (err error) {
 		scored, err = sd.search(gctx, g, nil, growing, sealedRowCount)
 		return err
 	})
-	// Sealed segments' Retrieve doesn't take the growing segments' lock.
+	// Retrieve pending vectors from sealed segments only. Retrieving from
+	// growing segments would wait for searches scanning them.
 	group.Go(func() (err error) {
-		vectors, err = sd.appliedVectors(gctx, lookup, pk, keys, sealed, nil, sealedRowCount)
+		sealedVectors, err = sd.retrieveSealedVectors(gctx, req.GetReq(), mvcc, pk.GetFieldID(), keyFilter, sealed, sealedRowCount)
 		return err
 	})
 	if err := group.Wait(); err != nil {
@@ -214,119 +208,102 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 	if err != nil {
 		return nil, 0, err
 	}
-	applied := make([]map[int64]float32, nq)
+	// Build one score map for pending keys from their visible rows in both segment types.
+	applied, err := appliedScores(decoded, sealedVectors, queries, score)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// Merge the pending keys' top hits with the search that excluded them.
+	extra := appliedResults(r.Req.GetMetricType(), appliedResult(k, keys, applied))
+	merged, data, err := mergeResults(ctx, append(results, extra), r.Req.GetMetricType(), nq, k)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// 2. Check the result against pending writes and get the tick to wait for.
+	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon)
+	return []*internalpb.SearchResults{merged}, fail, nil
+}
+
+func appliedScores(growing []*schemapb.SearchResultData, sealedVectors map[int64][]float32, queries [][]float32, score scorer) ([]map[int64]float32, error) {
+	applied := make([]map[int64]float32, len(queries))
 	for qi := range applied {
 		applied[qi] = make(map[int64]float32)
 	}
-	inGrowing := make(map[int64]bool)
-	for _, data := range decoded {
+	for _, data := range growing {
 		ids, scores, offset := data.GetIds().GetIntId().GetData(), data.GetScores(), int64(0)
 		for qi, n := range data.GetTopks() {
 			for i := offset; i < offset+n; i++ {
-				applied[qi][ids[i]] = scores[i]
-				inGrowing[ids[i]] = true
+				id := ids[i]
+				// An upsert's delete should mask the older row at this timestamp.
+				if _, ok := sealedVectors[id]; ok {
+					return nil, merr.WrapErrServiceInternalMsg("pending key %d is visible in both growing and sealed segments", id)
+				}
+				applied[qi][id] = scores[i]
 			}
 			offset += n
 		}
 	}
-	// A key in a growing and a sealed segment at mvcc is unexpected (an
-	// upsert's delete masks the older row): the full Retrieve keeps its
-	// newest row.
-	var twice []int64
-	for _, key := range keys {
-		if _, ok := vectors[key]; ok && inGrowing[key] {
-			twice = append(twice, key)
-		}
-	}
-	if len(twice) > 0 {
-		newest, err := sd.appliedVectors(ctx, r.Req, pk, twice, sealed, growing, sealedRowCount)
-		if err != nil {
-			return nil, 0, err
-		}
-		for _, key := range twice {
-			for qi := range applied {
-				delete(applied[qi], key)
-			}
-			delete(vectors, key)
-			if x, ok := newest[key]; ok {
-				vectors[key] = x
-			}
-		}
-	}
 	for qi, q := range queries {
-		for key, x := range vectors {
+		for key, x := range sealedVectors {
 			if len(x) == len(q) {
 				applied[qi][key] = score(q, x)
 			}
 		}
 	}
 
-	extra := appliedResults(r.Req.GetMetricType(), appliedResult(k, keys, applied))
-	merged, data, err := mergeResults(ctx, append(results, extra), r.Req.GetMetricType(), nq, k)
-	if err != nil {
-		return nil, 0, err
-	}
-	fail := gateFailure(data, queries, k, keys, applied, pending, r.Req.GetFieldId(), score, epsilon)
-	return []*internalpb.SearchResults{merged}, fail, nil
+	return applied, nil
 }
 
-// keyScores builds the search, from req, of the keys' scores at mvcc: the
-// same queries, filtered to "pk in keys", with topk the number of keys and
-// scores unrounded.
-func keyScores(req *querypb.SearchRequest, mvcc uint64, pk *schemapb.FieldSchema, keys []int64) (*querypb.SearchRequest, error) {
-	g := proto.Clone(req).(*querypb.SearchRequest)
-	g.Req.MvccTimestamp = mvcc
+// splitPendingSearch adds "pk not in keys" to the attempt's request and
+// returns a separate "pk in keys" search for all applied scores, unrounded.
+func splitPendingSearch(req *querypb.SearchRequest, keyFilter *planpb.Expr, keyCount int64) (*querypb.SearchRequest, error) {
 	var plan planpb.PlanNode
-	if err := proto.Unmarshal(g.Req.GetSerializedExprPlan(), &plan); err != nil {
+	if err := proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &plan); err != nil {
 		return nil, err
 	}
-	plan.GetVectorAnns().Predicates = keysIn(pk, keys)
-	plan.GetVectorAnns().GetQueryInfo().Topk = int64(len(keys))
-	plan.GetVectorAnns().GetQueryInfo().RoundDecimal = -1
-	blob, err := proto.Marshal(&plan)
+	anns := plan.GetVectorAnns()
+	anns.Predicates = &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{
+		Op:    planpb.UnaryExpr_Not,
+		Child: keyFilter,
+	}}}
+	hiddenPlan, err := proto.Marshal(&plan)
 	if err != nil {
 		return nil, err
 	}
-	g.Req.SerializedExprPlan = blob
-	g.Req.Topk = int64(len(keys))
+
+	anns.Predicates = keyFilter
+	anns.GetQueryInfo().Topk = keyCount
+	anns.GetQueryInfo().RoundDecimal = -1
+	scorePlan, err := proto.Marshal(&plan)
+	if err != nil {
+		return nil, err
+	}
+
+	g := proto.Clone(req).(*querypb.SearchRequest)
+	g.Req.SerializedExprPlan = scorePlan
+	g.Req.Topk = keyCount
 	g.Req.PkFilter = common.PkFilterNoPkFilter
+	req.Req.SerializedExprPlan = hiddenPlan
+	req.Req.PkFilter = common.PkFilterNoPkFilter
 	return g, nil
 }
 
-// hideKeys adds "pk not in keys" to a search's plan, which has no filter
-// (approxSearchable), so the index skips the keys.
-func hideKeys(req *internalpb.SearchRequest, pk *schemapb.FieldSchema, keys []int64) error {
-	var plan planpb.PlanNode
-	if err := proto.Unmarshal(req.GetSerializedExprPlan(), &plan); err != nil {
-		return err
-	}
-	plan.GetVectorAnns().Predicates = &planpb.Expr{Expr: &planpb.Expr_UnaryExpr{UnaryExpr: &planpb.UnaryExpr{
-		Op:    planpb.UnaryExpr_Not,
-		Child: keysIn(pk, keys),
-	}}}
-	blob, err := proto.Marshal(&plan)
-	if err != nil {
-		return err
-	}
-	req.SerializedExprPlan = blob
-	req.PkFilter = common.PkFilterNoPkFilter
-	return nil
-}
-
-// appliedVectors looks up the keys' vectors in the searched field at the
-// search's MVCC timestamp, in the pinned segments: the keys' applied
+// retrieveSealedVectors looks up the keys' vectors in the searched field
+// at mvcc in the pinned sealed segments: the keys' applied
 // versions.  A key missing from the map doesn't exist there.
-func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb.SearchRequest,
-	pk *schemapb.FieldSchema, keys []int64, sealed []SnapshotItem, growing []SegmentEntry, sealedRowCount map[int64]int64,
+func (sd *shardDelegator) retrieveSealedVectors(ctx context.Context, search *internalpb.SearchRequest, mvcc uint64,
+	pkField int64, keyFilter *planpb.Expr, sealed []SnapshotItem, sealedRowCount map[int64]int64,
 ) (map[int64][]float32, error) {
 	field := search.GetFieldId()
 	plan := &planpb.PlanNode{
-		Node:        &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: keysIn(pk, keys)}},
+		Node:        &planpb.PlanNode_Query{Query: &planpb.QueryPlanNode{Predicates: keyFilter}},
 		PlanOptions: &planpb.PlanOption{ExprUseJsonStats: planparserv2.ParseExprParams(nil).UseJSONStats},
 	}
 	// The workers' reducer needs the timestamp field, as the proxy's
 	// queries ask for it.
-	outputs := []int64{pk.GetFieldID(), field, common.TimeStampField}
+	outputs := []int64{pkField, field, common.TimeStampField}
 	plan.OutputFieldIds = outputs
 	plan.GetQuery().Limit = typeutil.Unlimited
 	blob, err := proto.Marshal(plan)
@@ -342,8 +319,8 @@ func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb
 			PartitionIDs:       search.GetPartitionIDs(),
 			SerializedExprPlan: blob,
 			OutputFieldsId:     outputs,
-			MvccTimestamp:      search.GetMvccTimestamp(),
-			GuaranteeTimestamp: search.GetMvccTimestamp(),
+			MvccTimestamp:      mvcc,
+			GuaranteeTimestamp: mvcc,
 			TimeoutTimestamp:   search.GetTimeoutTimestamp(),
 			Limit:              typeutil.Unlimited,
 			ConsistencyLevel:   search.GetConsistencyLevel(),
@@ -352,7 +329,7 @@ func (sd *shardDelegator) appliedVectors(ctx context.Context, search *internalpb
 		DmlChannels: []string{sd.vchannelName},
 		Scope:       querypb.DataScope_All,
 	}
-	tasks, err := organizeSubTask(ctx, req, sealed, growing, sd, true, sd.modifyQueryRequest)
+	tasks, err := organizeSubTask(ctx, req, sealed, nil, sd, true, sd.modifyQueryRequest)
 	if err != nil {
 		return nil, err
 	}

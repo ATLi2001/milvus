@@ -2,14 +2,11 @@ package delegator
 
 import (
 	"context"
-	"encoding/binary"
-	"math"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
-	"github.com/milvus-io/milvus-proto/go-api/v2/commonpb"
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
 	"github.com/milvus-io/milvus/internal/mocks/util/mock_segcore"
 	"github.com/milvus-io/milvus/internal/parser/planparserv2"
@@ -23,6 +20,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/planpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/util/funcutil"
 	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
@@ -59,7 +57,7 @@ func TestSealedWait(t *testing.T) {
 	require.Equal(t, uint64(30), sealedWait(pinned(1, 4), newestRow, 20, 30))
 }
 
-func TestKeyScores(t *testing.T) {
+func TestSplitPendingSearch(t *testing.T) {
 	schema := mock_segcore.GenTestCollectionSchema("acvdb-scores", schemapb.DataType_Int64, false)
 	helper, err := typeutil.CreateSchemaHelper(schema)
 	require.NoError(t, err)
@@ -69,9 +67,10 @@ func TestKeyScores(t *testing.T) {
 	require.NoError(t, err)
 	blob, err := proto.Marshal(plan)
 	require.NoError(t, err)
-	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: blob, Topk: 2, MetricType: metric.L2, MvccTimestamp: 5}}
+	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{SerializedExprPlan: blob, Topk: 2, MetricType: metric.L2, MvccTimestamp: 9}}
 
-	g, err := keyScores(req, 9, pk, []int64{-5, 3, 7})
+	keyFilter := keysIn(pk, []int64{-5, 3, 7})
+	g, err := splitPendingSearch(req, keyFilter, 3)
 	require.NoError(t, err)
 	require.Equal(t, uint64(9), g.GetReq().GetMvccTimestamp())
 	require.Equal(t, int64(3), g.GetReq().GetTopk())
@@ -80,13 +79,36 @@ func TestKeyScores(t *testing.T) {
 	require.NoError(t, proto.Unmarshal(g.GetReq().GetSerializedExprPlan(), &scored))
 	require.Equal(t, int64(3), scored.GetVectorAnns().GetQueryInfo().GetTopk())
 	require.Equal(t, int64(-1), scored.GetVectorAnns().GetQueryInfo().GetRoundDecimal())
-	require.True(t, proto.Equal(keysIn(pk, []int64{-5, 3, 7}), scored.GetVectorAnns().GetPredicates()))
-	// The original request is unchanged.
-	require.Equal(t, uint64(5), req.GetReq().GetMvccTimestamp())
-	require.Equal(t, blob, req.GetReq().GetSerializedExprPlan())
+	require.True(t, proto.Equal(keyFilter, scored.GetVectorAnns().GetPredicates()))
+	require.Equal(t, uint64(9), req.GetReq().GetMvccTimestamp())
+	require.Equal(t, int64(2), req.GetReq().GetTopk())
+	require.Equal(t, common.PkFilterNoPkFilter, req.GetReq().GetPkFilter())
+	var hidden planpb.PlanNode
+	require.NoError(t, proto.Unmarshal(req.GetReq().GetSerializedExprPlan(), &hidden))
+	require.Equal(t, int64(2), hidden.GetVectorAnns().GetQueryInfo().GetTopk())
+	require.Equal(t, int64(2), hidden.GetVectorAnns().GetQueryInfo().GetRoundDecimal())
 }
 
-// TestKeyScoresSearch runs keyScores' search on a growing segment in
+func TestAppliedScoresRejectsGrowingSealedDuplicate(t *testing.T) {
+	growing := []*schemapb.SearchResultData{{
+		Topks:  []int64{0, 1},
+		Ids:    &schemapb.IDs{IdField: &schemapb.IDs_IntId{IntId: &schemapb.LongArray{Data: []int64{7}}}},
+		Scores: []float32{0.5},
+	}}
+	queries := [][]float32{{1, 0}, {0, 1}}
+	ip, err := scorerFor(metric.IP)
+	require.NoError(t, err)
+
+	got, err := appliedScores(growing, map[int64][]float32{9: {1, 0}}, queries, ip)
+	require.NoError(t, err)
+	require.Equal(t, []map[int64]float32{{9: 1}, {7: 0.5, 9: 0}}, got)
+
+	got, err = appliedScores(growing, map[int64][]float32{7: {1, 0}}, queries, ip)
+	require.ErrorContains(t, err, "pending key 7 is visible in both growing and sealed segments")
+	require.Nil(t, got)
+}
+
+// TestKeyScoresSearch runs the score search on a growing segment in
 // segcore, and checks it returns each existing key, for every query, at
 // the gate's score: segcore's scores are the gate's for L2, IP and COSINE.
 func TestKeyScoresSearch(t *testing.T) {
@@ -161,16 +183,7 @@ func testKeyScoresSearch(t *testing.T, collectionID int64, metricType string) {
 	// Three existing keys and one that doesn't exist.
 	keys := []int64{pks[3], pks[17], pks[42], 1 << 40}
 	queries := [][]float32{vectors[pks[5]], vectors[pks[17]]}
-	values := make([][]byte, len(queries))
-	for i, q := range queries {
-		values[i] = make([]byte, 4*len(q))
-		for j, x := range q {
-			binary.LittleEndian.PutUint32(values[i][4*j:], math.Float32bits(x))
-		}
-	}
-	group, err := proto.Marshal(&commonpb.PlaceholderGroup{Placeholders: []*commonpb.PlaceholderValue{
-		{Tag: "$0", Type: commonpb.PlaceholderType_FloatVector, Values: values},
-	}})
+	group, err := proto.Marshal(funcutil.Float32VectorsToPlaceholderGroup(queries))
 	require.NoError(t, err)
 
 	plan, err := planparserv2.CreateSearchPlan(helper, "", "floatVectorField", &planpb.QueryInfo{Topk: 1, MetricType: metricType, SearchParams: "{}"}, nil, nil)
@@ -178,10 +191,10 @@ func testKeyScoresSearch(t *testing.T, collectionID int64, metricType string) {
 	blob, err := proto.Marshal(plan)
 	require.NoError(t, err)
 	req := &querypb.SearchRequest{Req: &internalpb.SearchRequest{
-		CollectionID: collectionID, PartitionIDs: []int64{partitionID}, FieldId: field.GetFieldID(),
+		CollectionID: collectionID, PartitionIDs: []int64{partitionID}, FieldId: field.GetFieldID(), MvccTimestamp: typeutil.MaxTimestamp,
 		SerializedExprPlan: blob, PlaceholderGroup: group, Nq: int64(len(queries)), Topk: 1, MetricType: metricType,
 	}}
-	g, err := keyScores(req, typeutil.MaxTimestamp, pk, keys)
+	g, err := splitPendingSearch(req, keysIn(pk, keys), int64(len(keys)))
 	require.NoError(t, err)
 
 	search, err := segcore.NewSearchRequest(collection.GetCCollection(), g, g.GetReq().GetPlaceholderGroup())

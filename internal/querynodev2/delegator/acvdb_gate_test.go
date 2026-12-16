@@ -17,6 +17,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/planpb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
 	"github.com/milvus-io/milvus/pkg/v2/util/metric"
 	"github.com/milvus-io/milvus/pkg/v2/util/typeutil"
 )
@@ -170,7 +171,8 @@ func TestHideKeys(t *testing.T) {
 	parsed, err := planparserv2.CreateRetrievePlan(helper, pk.GetName()+" in [3,-5]", nil)
 	require.NoError(t, err)
 	require.True(t, proto.Equal(parsed.GetQuery().GetPredicates(), keysIn(pk, []int64{-5, 3})))
-	require.NoError(t, hideKeys(req, pk, []int64{-5, 3}))
+	_, err = splitPendingSearch(&querypb.SearchRequest{Req: req}, keysIn(pk, []int64{-5, 3}), 2)
+	require.NoError(t, err)
 	require.Equal(t, common.PkFilterNoPkFilter, req.GetPkFilter())
 	var hidden planpb.PlanNode
 	require.NoError(t, proto.Unmarshal(req.GetSerializedExprPlan(), &hidden))
