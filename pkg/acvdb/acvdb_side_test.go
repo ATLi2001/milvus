@@ -3,6 +3,7 @@ package acvdb
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"testing"
 	"time"
@@ -161,4 +162,28 @@ func TestSnapshotWaitsForReplay(t *testing.T) {
 	require.NoError(t, got.err)
 	require.Equal(t, uint64(7), got.received)
 	require.Equal(t, []Write{{Tick: 7}}, got.writes)
+}
+
+func TestValidate(t *testing.T) {
+	_, _, ok := Validate()
+	require.False(t, ok)
+	t.Setenv(ValidateEnv, "0.05,16")
+	fraction, limit, ok := Validate()
+	require.True(t, ok)
+	require.Equal(t, 0.05, fraction)
+	require.Equal(t, 16, limit)
+	for _, s := range []string{"0.05", "1.5,16", "-0.1,16", "NaN,16", "0.05,0", "0.05,x"} {
+		t.Setenv(ValidateEnv, s)
+		require.Panics(t, func() { Validate() }, s)
+	}
+}
+
+func TestCountValidation(t *testing.T) {
+	CountValidation(0.02, false)
+	CountValidation(0.01, false)
+	require.Equal(t, 0.02, maxGap.Load())
+	CountValidation(math.Inf(1), true)
+	require.Equal(t, math.Inf(1), maxGap.Load())
+	require.Equal(t, uint64(3), validated.Load())
+	require.Equal(t, uint64(1), overEps.Load())
 }
