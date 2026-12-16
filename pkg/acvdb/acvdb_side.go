@@ -374,20 +374,24 @@ func DriftBudget() (epsilon float64, ok bool) {
 	return epsilon, true
 }
 
-// Approximate searches served, and of those, ones held by the gate at
-// least once; the side readers log them every countsEvery.
-var searches, held atomic.Uint64
+// Approximate searches served, ones held by the gate at least once, and
+// the new snapshots they took after a sealed segment load; the side
+// readers log them every countsEvery.
+var searches, held, resnapshots atomic.Uint64
 
 func logCounts() {
 	if n := searches.Load(); n > 0 {
-		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()))
+		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()),
+			zap.Uint64("resnapshots", resnapshots.Load()))
 	}
 }
 
-// CountSearch counts an approximate search, held or answered at once.
-func CountSearch(wasHeld bool) {
+// CountSearch counts an approximate search, held or answered at once,
+// and the new snapshots it took.
+func CountSearch(wasHeld bool, newSnapshots int) {
 	searches.Inc()
 	if wasHeld {
 		held.Inc()
 	}
+	resnapshots.Add(uint64(newSnapshots))
 }

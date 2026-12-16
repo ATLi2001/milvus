@@ -197,6 +197,8 @@ type shardDelegator struct {
 
 	approx     bool                                   // ACVDB's fork: acvdb_approx.go.
 	newestRows *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
+	loads      atomic.Uint64                          // ACVDB's fork: acvdb_approx.go.
+	loadStamps *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
 }
 
 // getLogger returns the zap logger with pre-defined shard attributes.

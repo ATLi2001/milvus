@@ -47,6 +47,7 @@ func (sd *shardDelegator) startApprox() {
 		return
 	}
 	sd.newestRows = typeutil.NewConcurrentMap[int64, uint64]()
+	sd.loadStamps = typeutil.NewConcurrentMap[int64, uint64]()
 	sd.approx = true
 }
 
@@ -69,16 +70,22 @@ func (sd *shardDelegator) isApprox(level commonpb.ConsistencyLevel) bool {
 // applied vectors (searchHidden); the post-search gate passes it unless a
 // relevant pending key's pending version differs by more than ε, and
 // otherwise it waits for tsafe to pass that key's writes and tries again.
+// An attempt that pins a sealed segment loaded after the snapshot takes a
+// new one first: the compaction that made the segment may have dropped
+// rows deleted past the old received.
 func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchRequest) ([]*internalpb.SearchResults, error) {
 	if err := approxSearchable(req.GetReq()); err != nil {
 		return nil, err
 	}
 	epsilon, _ := acvdb.DriftBudget()
+	// Read before the snapshot request, so a segment loaded after it is
+	// stamped past loads.
+	loads := sd.loads.Load()
 	writes, received, err := acvdb.Snapshot(ctx, sd.vchannelName, sd.GetTSafe())
 	if err != nil {
 		return nil, err
 	}
-	held := false
+	held, resnapshots := false, 0
 	for {
 		mvcc := min(sd.GetTSafe(), received)
 		pending := pendingAfter(writes, mvcc)
@@ -89,12 +96,21 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 			}
 			continue
 		}
-		results, fail, err := sd.searchHidden(ctx, req, mvcc, pending, epsilon)
+		results, fail, err := sd.searchHidden(ctx, req, mvcc, pending, epsilon, loads)
+		if errors.Is(err, errLoadedSince) {
+			resnapshots++
+			loads = sd.loads.Load()
+			writes, received, err = acvdb.Snapshot(ctx, sd.vchannelName, sd.GetTSafe())
+			if err != nil {
+				return nil, err
+			}
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
 		if fail == 0 {
-			acvdb.CountSearch(held)
+			acvdb.CountSearch(held, resnapshots)
 			acvdb.LogRead(ctx, "search", mvcc, received)
 			return results, nil
 		}
@@ -137,10 +153,16 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 	return 0
 }
 
+// errLoadedSince is searchHidden's error when it pins a sealed segment
+// loaded after the search's snapshot.
+var errLoadedSince = errors.New("acvdb: a sealed segment was loaded after the snapshot")
+
 // searchHidden runs the search at mvcc and scores pending keys using their
 // rows visible at mvcc in growing and sealed segments. It returns a wait
-// tick if the sealed segments or the gate require a retry, or zero on success.
-func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64) ([]*internalpb.SearchResults, uint64, error) {
+// tick if the sealed segments or the gate require a retry, or zero on
+// success, and errLoadedSince if a pinned sealed segment's load stamp is
+// past loads.
+func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64, loads uint64) ([]*internalpb.SearchResults, uint64, error) {
 	// 1. Build the search result from rows visible at mvcc.
 	r := proto.Clone(req).(*querypb.SearchRequest)
 	r.Req.MvccTimestamp = mvcc
@@ -149,6 +171,9 @@ func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchR
 		return nil, 0, err
 	}
 	defer sd.distribution.Unpin(version)
+	if loadedSince(sealed, sd.loadStamp, loads) {
+		return nil, 0, errLoadedSince
+	}
 	keys := pendingKeys(pending)
 	if len(keys) == 0 {
 		// Search both segment types directly when there are no pending keys.
@@ -420,13 +445,16 @@ func (sd *shardDelegator) waitApplied(ctx context.Context, tick uint64) error {
 	return err
 }
 
-// recordNewestRows records each loaded sealed segment's newest row
+// recordLoads stamps the loaded sealed segments with a new load count,
+// before they become readable, and records each one's newest row
 // timestamp, the latest end of its insert binlogs' time ranges.
-func (sd *shardDelegator) recordNewestRows(infos []*querypb.SegmentLoadInfo) {
+func (sd *shardDelegator) recordLoads(infos []*querypb.SegmentLoadInfo) {
 	if !sd.approx {
 		return
 	}
+	stamp := sd.loads.Inc()
 	for _, info := range infos {
+		sd.loadStamps.Insert(info.GetSegmentID(), stamp)
 		newest := uint64(0)
 		for _, field := range info.GetBinlogPaths() {
 			for _, binlog := range field.GetBinlogs() {
@@ -439,17 +467,42 @@ func (sd *shardDelegator) recordNewestRows(infos []*querypb.SegmentLoadInfo) {
 	}
 }
 
-// forgetNewestRows forgets the released sealed segments no longer in the
+// forgetLoads forgets the released sealed segments no longer in the
 // distribution.
-func (sd *shardDelegator) forgetNewestRows(released []SegmentEntry) {
+func (sd *shardDelegator) forgetLoads(released []SegmentEntry) {
 	if !sd.approx {
 		return
 	}
 	for _, entry := range released {
 		if !sd.distribution.SealedSegmentExists(entry.SegmentID) {
 			sd.newestRows.Remove(entry.SegmentID)
+			sd.loadStamps.Remove(entry.SegmentID)
 		}
 	}
+}
+
+// loadStamp returns a sealed segment's load stamp.  A segment made
+// readable without recordLoads (SyncDistribution) is stamped when first
+// seen, so the search that sees it takes a new snapshot.
+func (sd *shardDelegator) loadStamp(segmentID int64) uint64 {
+	if stamp, ok := sd.loadStamps.Get(segmentID); ok {
+		return stamp
+	}
+	stamp, _ := sd.loadStamps.GetOrInsert(segmentID, sd.loads.Inc())
+	return stamp
+}
+
+// loadedSince reports whether a pinned sealed segment's load stamp is
+// past loads.
+func loadedSince(sealed []SnapshotItem, loadStamp func(segmentID int64) uint64, loads uint64) bool {
+	for _, item := range sealed {
+		for _, segment := range item.Segments {
+			if loadStamp(segment.SegmentID) > loads {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // sealedWait returns the tick tsafe must reach before the pinned sealed

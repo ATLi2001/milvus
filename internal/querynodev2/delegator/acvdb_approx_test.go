@@ -57,6 +57,48 @@ func TestSealedWait(t *testing.T) {
 	require.Equal(t, uint64(30), sealedWait(pinned(1, 4), newestRow, 20, 30))
 }
 
+func TestLoadedSince(t *testing.T) {
+	stamps := map[int64]uint64{1: 3, 2: 5}
+	pinned := []SnapshotItem{{Segments: []SegmentEntry{{SegmentID: 1}}}, {Segments: []SegmentEntry{{SegmentID: 2}}}}
+	stamp := func(id int64) uint64 { return stamps[id] }
+	require.False(t, loadedSince(nil, stamp, 0))
+	require.True(t, loadedSince(pinned, stamp, 4))
+	require.False(t, loadedSince(pinned, stamp, 5))
+}
+
+func TestLoadStamps(t *testing.T) {
+	sd := &shardDelegator{approx: true, newestRows: typeutil.NewConcurrentMap[int64, uint64](), loadStamps: typeutil.NewConcurrentMap[int64, uint64]()}
+	pinned := func(ids ...int64) []SnapshotItem {
+		var entries []SegmentEntry
+		for _, id := range ids {
+			entries = append(entries, SegmentEntry{SegmentID: id})
+		}
+		return []SnapshotItem{{Segments: entries}}
+	}
+	load := func(ids ...int64) {
+		var infos []*querypb.SegmentLoadInfo
+		for _, id := range ids {
+			infos = append(infos, &querypb.SegmentLoadInfo{SegmentID: id})
+		}
+		sd.recordLoads(infos)
+	}
+
+	// A segment loaded before the search reads the counter is covered by
+	// its snapshot.
+	load(1, 2)
+	loads := sd.loads.Load()
+	require.False(t, loadedSince(pinned(1, 2), sd.loadStamp, loads))
+	// One loaded after it is stamped past it, so the search re-snapshots.
+	load(3)
+	require.True(t, loadedSince(pinned(1, 3), sd.loadStamp, loads))
+	loads = sd.loads.Load()
+	require.False(t, loadedSince(pinned(1, 3), sd.loadStamp, loads))
+	// One made readable without a load is stamped when first seen.
+	require.True(t, loadedSince(pinned(4), sd.loadStamp, loads))
+	loads = sd.loads.Load()
+	require.False(t, loadedSince(pinned(4), sd.loadStamp, loads))
+}
+
 func TestSplitPendingSearch(t *testing.T) {
 	schema := mock_segcore.GenTestCollectionSchema("acvdb-scores", schemapb.DataType_Int64, false)
 	helper, err := typeutil.CreateSchemaHelper(schema)
