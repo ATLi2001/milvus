@@ -62,6 +62,7 @@ import (
 	"github.com/milvus-io/milvus/internal/util/segcore"
 	"github.com/milvus-io/milvus/internal/util/sessionutil"
 	"github.com/milvus-io/milvus/internal/util/streamingutil/util"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/common"
 	"github.com/milvus-io/milvus/pkg/v2/config"
 	"github.com/milvus-io/milvus/pkg/v2/log"
@@ -110,6 +111,7 @@ type QueryNode struct {
 	subscribingChannels   *typeutil.ConcurrentSet[string]
 	unsubscribingChannels *typeutil.ConcurrentSet[string]
 	delegators            *typeutil.ConcurrentMap[string, delegator.ShardDelegator]
+	validationGroup       *delegator.ValidationGroup
 	serverID              int64
 
 	// segment loader
@@ -153,6 +155,7 @@ func NewQueryNode(ctx context.Context, factory dependency.Factory) *QueryNode {
 		cancel:           cancel,
 		factory:          factory,
 		lifetime:         lifetime.NewLifetime(commonpb.StateCode_Abnormal),
+		validationGroup:  delegator.NewValidationGroup(ctx),
 		metricsRequest:   metricsinfo.NewMetricsRequest(),
 		distDeltaTracker: newDataDistributionDeltaTracker(),
 	}
@@ -480,6 +483,10 @@ func (node *QueryNode) Stop() error {
 	log := log.Ctx(node.ctx)
 	node.stopOnce.Do(func() {
 		log.Info("Query node stop...")
+		if node.validationGroup != nil {
+			node.validationGroup.Stop()
+		}
+		acvdb.LogSearchCounts()
 		err := node.session.GoingStop()
 		if err != nil {
 			log.Warn("session fail to go stopping state", zap.Error(err))
@@ -574,6 +581,7 @@ func (node *QueryNode) Stop() error {
 		if node.pipelineManager != nil {
 			node.pipelineManager.Close()
 		}
+		acvdb.LogSearchCounts()
 
 		if node.session != nil {
 			node.session.Stop()

@@ -16,6 +16,7 @@ import (
 	"github.com/milvus-io/milvus/pkg/v2/acvdb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/internalpb"
 	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/util/lifetime"
 )
 
 // Validating approximate searches (ACVDB's fork; acvdb_approx.go): with
@@ -26,20 +27,46 @@ import (
 // validateTimeout bounds a validation's wait for tsafe and its search.
 const validateTimeout = time.Minute
 
+// ValidationGroup lets a query node drain its validation checks before
+// waiting for shard migration during shutdown.
+type ValidationGroup struct {
+	ctx      context.Context
+	cancel   context.CancelFunc
+	lifetime lifetime.Lifetime[lifetime.State]
+}
+
+func NewValidationGroup(ctx context.Context) *ValidationGroup {
+	ctx, cancel := context.WithCancel(ctx)
+	return &ValidationGroup{ctx: ctx, cancel: cancel, lifetime: lifetime.NewLifetime(lifetime.Working)}
+}
+
+func (g *ValidationGroup) Stop() {
+	g.lifetime.SetState(lifetime.Stopped)
+	g.cancel()
+	g.lifetime.Wait()
+}
+
 // validator chooses the searches to validate, holding a slot for each
 // open validation.
 type validator struct {
 	fraction float64
 	slots    chan struct{}
+	group    *ValidationGroup
+	ctx      context.Context
+	cancel   context.CancelFunc
 }
 
 // newValidator returns acvdb.Validate's validator, or nil if it is unset.
-func newValidator() *validator {
+func newValidator(group *ValidationGroup) *validator {
 	fraction, limit, ok := acvdb.Validate()
 	if !ok {
 		return nil
 	}
-	return &validator{fraction: fraction, slots: make(chan struct{}, limit)}
+	if group == nil {
+		group = NewValidationGroup(context.Background())
+	}
+	ctx, cancel := context.WithCancel(group.ctx)
+	return &validator{fraction: fraction, slots: make(chan struct{}, limit), group: group, ctx: ctx, cancel: cancel}
 }
 
 // choose reports whether to validate a search, always if it was held or
@@ -58,8 +85,8 @@ func (v *validator) choose(always bool) bool {
 	}
 }
 
-// errLayoutChanged is referenceGap's error when the pinned segments
-// changed before tsafe passed received.
+// errLayoutChanged is referenceGap's error when the reference pin has
+// a different layout.
 var errLayoutChanged = errors.New("acvdb: the pinned segments changed")
 
 // validate validates a returned search in the background if the validator
@@ -68,24 +95,40 @@ var errLayoutChanged = errors.New("acvdb: the pinned segments changed")
 func (sd *shardDelegator) validate(req *querypb.SearchRequest, pin segmentPin, received uint64,
 	results []*internalpb.SearchResults, epsilon float64, always bool,
 ) {
-	if !sd.validator.choose(always) {
+	v := sd.validator
+	if v == nil || v.group.lifetime.Add(sd.IsWorking) != nil {
 		return
 	}
+	if !v.choose(always) {
+		v.group.lifetime.Done()
+		return
+	}
+	if err := sd.lifetime.Add(sd.IsWorking); err != nil {
+		<-v.slots
+		acvdb.CountDropped()
+		v.group.lifetime.Done()
+		return
+	}
+	layout := pin.layout()
 	req = proto.Clone(req).(*querypb.SearchRequest)
 	results = lo.Map(results, func(r *internalpb.SearchResults, _ int) *internalpb.SearchResults {
 		return proto.Clone(r).(*internalpb.SearchResults)
 	})
 	go func() {
-		defer func() { <-sd.validator.slots }()
-		ctx, cancel := context.WithTimeout(context.Background(), validateTimeout)
+		defer v.group.lifetime.Done()
+		defer sd.lifetime.Done()
+		defer func() { <-v.slots }()
+		ctx, cancel := context.WithTimeout(v.ctx, validateTimeout)
 		defer cancel()
-		gap, over, err := sd.referenceGap(ctx, req, pin, received, results, epsilon)
+		gap, over, err := sd.referenceGap(ctx, req, layout, received, results, epsilon)
 		if errors.Is(err, errLayoutChanged) {
 			acvdb.CountChanged()
 			return
 		}
 		if err != nil {
-			sd.getLogger(ctx).Warn("acvdb: validating an approximate search", zap.Error(err))
+			if v.ctx.Err() == nil {
+				sd.getLogger(ctx).Warn("acvdb: validating an approximate search", zap.Error(err))
+			}
 			acvdb.CountDropped()
 			return
 		}
@@ -93,22 +136,34 @@ func (sd *shardDelegator) validate(req *querypb.SearchRequest, pin segmentPin, r
 	}()
 }
 
-// referenceGap waits for tsafe to pass received and returns scoreGap
+// waitValidationTSafe observes the actual tSafe without requesting time ticks.
+func (sd *shardDelegator) waitValidationTSafe(ctx context.Context, received uint64) error {
+	sd.tsCond.L.Lock()
+	for sd.GetTSafe() < received {
+		if err := sd.tsCond.Wait(ctx); err != nil {
+			return err // Wait releases the lock on cancellation.
+		}
+	}
+	sd.tsCond.L.Unlock()
+	return nil
+}
+
+// referenceGap waits for tSafe to reach received and returns scoreGap
 // between the search's results and a stock search at MVCC received.
-// That search runs on the segments pinned now, if they are pin's sealed
+// That search runs on the segments pinned now, if they are layout's sealed
 // segments and its growing ones and newer: deletes go only to segments in
 // the distribution, so a segment in pin removed since may have missed
 // some up to received, and a growing segment created since and already
 // sealed would have rows up to received in no searched segment.
-func (sd *shardDelegator) referenceGap(ctx context.Context, req *querypb.SearchRequest, pin segmentPin, received uint64,
+func (sd *shardDelegator) referenceGap(ctx context.Context, req *querypb.SearchRequest, layout segmentLayout, received uint64,
 	results []*internalpb.SearchResults, epsilon float64,
 ) (float64, bool, error) {
+	if err := sd.waitValidationTSafe(ctx, received); err != nil {
+		return 0, false, err
+	}
 	metricType, nq, k := req.GetReq().GetMetricType(), req.GetReq().GetNq(), req.GetReq().GetTopk()
 	_, approx, err := mergeResults(ctx, results, metricType, nq, k)
 	if err != nil {
-		return 0, false, err
-	}
-	if err := sd.waitApplied(ctx, received); err != nil {
 		return 0, false, err
 	}
 	now, err := sd.pinReadable(req.GetReq().GetPartitionIDs())
@@ -116,7 +171,7 @@ func (sd *shardDelegator) referenceGap(ctx context.Context, req *querypb.SearchR
 		return 0, false, err
 	}
 	defer sd.distribution.Unpin(now.version)
-	if !sameLayout(pin, now) {
+	if !sameLayout(layout, now.layout()) {
 		return 0, false, errLayoutChanged
 	}
 	req.Req.MvccTimestamp = received
@@ -132,23 +187,28 @@ func (sd *shardDelegator) referenceGap(ctx context.Context, req *querypb.SearchR
 	return gap, over, nil
 }
 
-// sameLayout reports whether now has the sealed segments pin has and no
-// others, and every growing segment pin has.
-func sameLayout(pin, now segmentPin) bool {
-	sealed := func(items []SnapshotItem) []int64 {
-		var ids []int64
-		for _, item := range items {
-			for _, s := range item.Segments {
-				ids = append(ids, s.SegmentID)
-			}
+// segmentLayout records the segment IDs without keeping the pin's entries.
+type segmentLayout struct {
+	sealed  []int64
+	growing []int64
+}
+
+func (pin segmentPin) layout() segmentLayout {
+	var sealed []int64
+	for _, item := range pin.sealed {
+		for _, s := range item.Segments {
+			sealed = append(sealed, s.SegmentID)
 		}
-		slices.Sort(ids)
-		return ids
 	}
-	growing := func(entries []SegmentEntry) []int64 {
-		return lo.Map(entries, func(s SegmentEntry, _ int) int64 { return s.SegmentID })
-	}
-	return slices.Equal(sealed(pin.sealed), sealed(now.sealed)) && lo.Every(growing(now.growing), growing(pin.growing))
+	slices.Sort(sealed)
+	growing := lo.Map(pin.growing, func(s SegmentEntry, _ int) int64 { return s.SegmentID })
+	return segmentLayout{sealed: sealed, growing: growing}
+}
+
+// sameLayout reports whether now has exactly the original sealed segments
+// and contains every original growing segment.
+func sameLayout(original, now segmentLayout) bool {
+	return slices.Equal(original.sealed, now.sealed) && lo.Every(now.growing, original.growing)
 }
 
 // scoreSlack is how far, relative to a score, float32 rounding may move it:

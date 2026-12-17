@@ -1,12 +1,21 @@
 package delegator
 
 import (
+	"context"
 	"math"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/atomic"
 
 	"github.com/milvus-io/milvus-proto/go-api/v2/schemapb"
+	"github.com/milvus-io/milvus/pkg/v2/acvdb"
+	"github.com/milvus-io/milvus/pkg/v2/proto/querypb"
+	"github.com/milvus-io/milvus/pkg/v2/util/lifetime"
+	"github.com/milvus-io/milvus/pkg/v2/util/paramtable"
+	"github.com/milvus-io/milvus/pkg/v2/util/syncutil"
 )
 
 func TestScoreGap(t *testing.T) {
@@ -54,7 +63,7 @@ func TestValidateChoice(t *testing.T) {
 }
 
 func TestValidateLayout(t *testing.T) {
-	pin := func(sealed [][]int64, growing ...int64) segmentPin {
+	layout := func(sealed [][]int64, growing ...int64) segmentLayout {
 		var p segmentPin
 		for node, ids := range sealed {
 			item := SnapshotItem{NodeID: int64(node)}
@@ -66,15 +75,63 @@ func TestValidateLayout(t *testing.T) {
 		for _, id := range growing {
 			p.growing = append(p.growing, SegmentEntry{SegmentID: id})
 		}
-		return p
+		return p.layout()
 	}
-	first := pin([][]int64{{1, 2}, {3}}, 10, 11)
+	first := layout([][]int64{{1, 2}, {3}}, 10, 11)
 	require.True(t, sameLayout(first, first))
 	// The same sealed segments on other nodes, and a new growing one.
-	require.True(t, sameLayout(first, pin([][]int64{{3, 1}, {2}}, 11, 10, 12)))
+	require.True(t, sameLayout(first, layout([][]int64{{3, 1}, {2}}, 11, 10, 12)))
 	// A sealed segment released, or one loaded.
-	require.False(t, sameLayout(first, pin([][]int64{{1, 2}}, 10, 11)))
-	require.False(t, sameLayout(first, pin([][]int64{{1, 2}, {3, 4}}, 10, 11)))
+	require.False(t, sameLayout(first, layout([][]int64{{1, 2}}, 10, 11)))
+	require.False(t, sameLayout(first, layout([][]int64{{1, 2}, {3, 4}}, 10, 11)))
 	// A growing segment sealed and released.
-	require.False(t, sameLayout(first, pin([][]int64{{1, 2}, {3}}, 11, 12)))
+	require.False(t, sameLayout(first, layout([][]int64{{1, 2}, {3}}, 11, 12)))
+}
+
+func TestValidationWaitsForActualTSafe(t *testing.T) {
+	paramtable.Init()
+	params := paramtable.Get()
+	key := params.QueryNodeCfg.DowngradeTsafe.Key
+	require.NoError(t, params.Save(key, "true"))
+	t.Cleanup(func() { require.NoError(t, params.Reset(key)) })
+
+	sd := &shardDelegator{
+		tsCond:                     syncutil.NewContextCond(&sync.Mutex{}),
+		latestTsafe:                atomic.NewUint64(0),
+		latestRequiredMVCCTimeTick: atomic.NewUint64(0),
+		catchingUpStreamingData:    atomic.NewBool(false),
+	}
+	sd.UpdateTSafe(9)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+	defer cancel()
+	require.ErrorIs(t, sd.waitValidationTSafe(ctx, 10), context.DeadlineExceeded)
+	require.Zero(t, sd.GetLatestRequiredMVCCTimeTick())
+
+	sd.UpdateTSafe(10)
+	require.NoError(t, sd.waitValidationTSafe(context.Background(), 10))
+	// A reached tSafe passes even once the check is canceled.
+	ctx, cancel = context.WithCancel(context.Background())
+	cancel()
+	require.NoError(t, sd.waitValidationTSafe(ctx, 10))
+	require.ErrorIs(t, sd.waitValidationTSafe(ctx, 11), context.Canceled)
+}
+
+func TestValidationGroupStop(t *testing.T) {
+	t.Setenv(acvdb.ValidateEnv, "1,1")
+	group := NewValidationGroup(context.Background())
+	t.Cleanup(group.Stop)
+	sd := &shardDelegator{
+		lifetime:    lifetime.NewLifetime(lifetime.Working),
+		tsCond:      syncutil.NewContextCond(&sync.Mutex{}),
+		latestTsafe: atomic.NewUint64(0),
+		validator:   newValidator(group),
+	}
+	t.Cleanup(sd.validator.cancel)
+	req := &querypb.SearchRequest{}
+	sd.validate(req, segmentPin{}, 1, nil, 0, true)
+	require.Len(t, sd.validator.slots, 1)
+	group.Stop()
+	require.Empty(t, sd.validator.slots)
+	sd.validate(req, segmentPin{}, 1, nil, 0, true)
+	require.Empty(t, sd.validator.slots)
 }

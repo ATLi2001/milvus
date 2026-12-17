@@ -186,7 +186,7 @@ func (r *sideReader) run(ctx context.Context) {
 	lastLog := time.Now()
 	for ctx.Err() == nil {
 		if time.Since(lastLog) >= countsEvery {
-			logCounts()
+			LogSearchCounts()
 			lastLog = time.Now()
 		}
 		if broker == nil {
@@ -377,7 +377,7 @@ func DriftBudget() (epsilon float64, ok bool) {
 
 // ValidateEnv checks approximate searches against a stock search at
 // received: "<fraction>,<cap>", the share of searches checked besides
-// every held or re-snapshotted one, and the most checks open at once.
+// every held or re-snapshotted one, and the most checks open at once per shard.
 const ValidateEnv = "ACVDB_VALIDATE"
 
 // Validate is ValidateEnv's fraction and cap; ok is false if it is unset.
@@ -403,12 +403,17 @@ func Validate() (fraction float64, limit int, ok bool) {
 // was over ε, and the largest gap.  The side readers log them every
 // countsEvery.
 var (
-	searches, held, resnapshots atomic.Uint64
+	searches, held, resnapshots          atomic.Uint64
 	validated, dropped, changed, overEps atomic.Uint64
 	maxGap                               atomic.Float64
+	countsLogMu                          sync.Mutex
 )
 
-func logCounts() {
+// LogSearchCounts logs process-wide search totals, periodically and after
+// the query node has drained its validation checks at shutdown.
+func LogSearchCounts() {
+	countsLogMu.Lock()
+	defer countsLogMu.Unlock()
 	if n := searches.Load(); n > 0 {
 		log.Info("acvdb: approximate searches", zap.Uint64("searches", n), zap.Uint64("held", held.Load()),
 			zap.Uint64("resnapshots", resnapshots.Load()), zap.Uint64("validated", validated.Load()),

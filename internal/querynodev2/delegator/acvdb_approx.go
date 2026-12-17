@@ -48,7 +48,7 @@ func (sd *shardDelegator) startApprox() {
 	}
 	sd.newestRows = typeutil.NewConcurrentMap[int64, uint64]()
 	sd.loadStamps = typeutil.NewConcurrentMap[int64, uint64]()
-	sd.validator = newValidator()
+	sd.validator = newValidator(sd.validationGroup)
 	sd.approx = true
 }
 
