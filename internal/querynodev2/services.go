@@ -274,6 +274,7 @@ func (node *QueryNode) WatchDmChannels(ctx context.Context, req *querypb.WatchDm
 		node.chunkManager,
 		queryView,
 		delegator.WithLeaderViewUpdatedCallback(node.markLeaderViewUpdated),
+		delegator.WithValidationGroup(node.validationGroup),
 	)
 	if err != nil {
 		log.Warn("failed to create shard delegator", zap.Error(err))

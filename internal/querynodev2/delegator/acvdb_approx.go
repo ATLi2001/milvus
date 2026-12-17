@@ -48,6 +48,7 @@ func (sd *shardDelegator) startApprox() {
 	}
 	sd.newestRows = typeutil.NewConcurrentMap[int64, uint64]()
 	sd.loadStamps = typeutil.NewConcurrentMap[int64, uint64]()
+	sd.validator = newValidator(sd.validationGroup)
 	sd.approx = true
 }
 
@@ -96,7 +97,12 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 			}
 			continue
 		}
-		results, fail, err := sd.searchHidden(ctx, req, mvcc, pending, epsilon, loads)
+		pin, err := sd.pinReadable(req.GetReq().GetPartitionIDs())
+		if err != nil {
+			return nil, err
+		}
+		results, fail, err := sd.searchHidden(ctx, req, pin, mvcc, pending, epsilon, loads)
+		sd.distribution.Unpin(pin.version)
 		if errors.Is(err, errLoadedSince) {
 			resnapshots++
 			loads = sd.loads.Load()
@@ -112,6 +118,7 @@ func (sd *shardDelegator) searchApprox(ctx context.Context, req *querypb.SearchR
 		if fail == 0 {
 			acvdb.CountSearch(held, resnapshots)
 			acvdb.LogRead(ctx, "search", mvcc, received)
+			sd.validate(req, pin, received, results, epsilon, held || resnapshots > 0)
 			return results, nil
 		}
 		held = true
@@ -157,27 +164,40 @@ func opaqueTick(pending []acvdb.Write) uint64 {
 // loaded after the search's snapshot.
 var errLoadedSince = errors.New("acvdb: a sealed segment was loaded after the snapshot")
 
-// searchHidden runs the search at mvcc and scores pending keys using their
-// rows visible at mvcc in growing and sealed segments. It returns a wait
-// tick if the sealed segments or the gate require a retry, or zero on
-// success, and errLoadedSince if a pinned sealed segment's load stamp is
-// past loads.
-func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, mvcc uint64, pending []acvdb.Write, epsilon float64, loads uint64) ([]*internalpb.SearchResults, uint64, error) {
+// segmentPin is one pin of the readable segments, released by Unpin of
+// its version.
+type segmentPin struct {
+	sealed         []SnapshotItem
+	growing        []SegmentEntry
+	sealedRowCount map[int64]int64
+	version        int64
+}
+
+func (sd *shardDelegator) pinReadable(partitions []int64) (segmentPin, error) {
+	var pin segmentPin
+	var err error
+	pin.sealed, pin.growing, pin.sealedRowCount, pin.version, err = sd.distribution.PinReadableSegments(1.0, partitions...)
+	return pin, err
+}
+
+// searchHidden runs the search at mvcc on the pinned segments and scores
+// pending keys using their rows visible at mvcc in growing and sealed
+// segments. It returns a wait tick if the sealed segments or the gate
+// require a retry, or zero on success, and errLoadedSince if a pinned
+// sealed segment's load stamp is past loads.  It leaves pin.sealed intact.
+func (sd *shardDelegator) searchHidden(ctx context.Context, req *querypb.SearchRequest, pin segmentPin, mvcc uint64, pending []acvdb.Write, epsilon float64, loads uint64) ([]*internalpb.SearchResults, uint64, error) {
 	// 1. Build the search result from rows visible at mvcc.
 	r := proto.Clone(req).(*querypb.SearchRequest)
 	r.Req.MvccTimestamp = mvcc
-	sealed, growing, sealedRowCount, version, err := sd.distribution.PinReadableSegments(1.0, r.GetReq().GetPartitionIDs()...)
-	if err != nil {
-		return nil, 0, err
-	}
-	defer sd.distribution.Unpin(version)
+	sealed, growing, sealedRowCount := pin.sealed, pin.growing, pin.sealedRowCount
 	if loadedSince(sealed, sd.loadStamp, loads) {
 		return nil, 0, errLoadedSince
 	}
 	keys := pendingKeys(pending)
 	if len(keys) == 0 {
-		// Search both segment types directly when there are no pending keys.
-		results, err := sd.search(ctx, r, sealed, growing, sealedRowCount)
+		// Search both segment types directly when there are no pending
+		// keys. Searching prunes the sealed list it is given.
+		results, err := sd.search(ctx, r, slices.Clone(sealed), growing, sealedRowCount)
 		return results, 0, err
 	}
 	if wait := sealedWait(sealed, sd.newestRows.Get, mvcc, pending[len(pending)-1].Tick); wait > 0 {

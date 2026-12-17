@@ -123,6 +123,10 @@ var _ ShardDelegator = (*shardDelegator)(nil)
 // ShardDelegatorOption customizes shard delegator creation.
 type ShardDelegatorOption func(*shardDelegator)
 
+func WithValidationGroup(group *ValidationGroup) ShardDelegatorOption {
+	return func(sd *shardDelegator) { sd.validationGroup = group }
+}
+
 // WithLeaderViewUpdatedCallback registers a callback for leader view changes.
 func WithLeaderViewUpdatedCallback(callback func(channel string)) ShardDelegatorOption {
 	return func(sd *shardDelegator) {
@@ -195,10 +199,12 @@ type shardDelegator struct {
 
 	leaderViewUpdatedCallback func(channel string)
 
-	approx     bool                                   // ACVDB's fork: acvdb_approx.go.
-	newestRows *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
-	loads      atomic.Uint64                          // ACVDB's fork: acvdb_approx.go.
-	loadStamps *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
+	approx          bool                                   // ACVDB's fork: acvdb_approx.go.
+	newestRows      *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
+	loads           atomic.Uint64                          // ACVDB's fork: acvdb_approx.go.
+	loadStamps      *typeutil.ConcurrentMap[int64, uint64] // ACVDB's fork: acvdb_approx.go.
+	validator       *validator                             // ACVDB's fork: acvdb_validate.go.
+	validationGroup *ValidationGroup                       // ACVDB's fork: acvdb_validate.go.
 }
 
 // getLogger returns the zap logger with pre-defined shard attributes.
@@ -1231,6 +1237,9 @@ func (w *StatusWrapper) GetStatus() *commonpb.Status {
 func (sd *shardDelegator) Close() {
 	sd.lifetime.SetState(lifetime.Stopped)
 	sd.lifetime.Close()
+	if sd.validator != nil {
+		sd.validator.cancel()
+	}
 	// broadcast to all waitTsafe to quit
 	sd.tsCond.LockAndBroadcast()
 	sd.tsCond.L.Unlock()
